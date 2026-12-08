@@ -1340,3 +1340,93 @@ class TgMessageParser:
                     return False
 
         return True
+
+    @classmethod
+    def build_subscribe_search_queries(cls, rule: Dict[str, Any]) -> List[str]:
+        """构造多级检索词列表：优先携带季数/单集以突破 t.me/s 单词 22 条结果硬上限，并保留纯片名兜底"""
+        kw = str(rule.get("keyword") or "").strip()
+        if not kw:
+            return []
+
+        season = rule.get("season")
+        ep_start = rule.get("ep_start")
+        ep_end = rule.get("ep_end")
+
+        candidates: List[str] = []
+        if season is not None:
+            s_tag = f"S{int(season):02d}"
+            if ep_start is not None and ep_end is not None and int(ep_start) == int(ep_end):
+                ep_num = int(ep_start)
+                candidates.append(f"{kw} {s_tag} E{ep_num:02d}")
+                candidates.append(f"{kw} {s_tag}E{ep_num:02d}")
+            candidates.append(f"{kw} {s_tag}")
+        candidates.append(kw)
+
+        seen: set[str] = set()
+        queries: List[str] = []
+        for q in candidates:
+            q_clean = re.sub(r"\s+", " ", q).strip()
+            if q_clean and q_clean not in seen:
+                seen.add(q_clean)
+                queries.append(q_clean)
+        return queries
+
+    @classmethod
+    def extract_covered_episodes(cls, item: Dict[str, Any], target_season: Optional[int] = None) -> set[int]:
+        """从解析结果或数据库记录中提取覆盖的集数集合，支持季数过滤与多集范围展开"""
+        if not isinstance(item, dict):
+            return set()
+
+        raw_season = item.get("season")
+        if target_season is not None and raw_season is not None:
+            try:
+                if int(raw_season) != int(target_season):
+                    return set()
+            except (ValueError, TypeError):
+                pass
+
+        ep_start = item.get("ep_start")
+        ep_end = item.get("ep_end")
+        if ep_start is not None and ep_end is not None:
+            try:
+                e1, e2 = int(ep_start), int(ep_end)
+                if 1 <= e1 <= e2 <= 500:
+                    return set(range(e1, e2 + 1))
+            except (ValueError, TypeError):
+                pass
+
+        ep_single = item.get("episode")
+        if ep_single is not None:
+            try:
+                ep_val = int(ep_single)
+                if 1 <= ep_val <= 500:
+                    return {ep_val}
+            except (ValueError, TypeError):
+                pass
+
+        scan_text = f"{item.get('ep_tag') or ''} {item.get('title') or ''} {item.get('media_title') or ''}".strip()
+        if not scan_text:
+            return set()
+
+        m_ser = cls.RE_SEASON_EP_RANGE.search(scan_text)
+        if m_ser:
+            try:
+                s_val = int(m_ser.group(1))
+                e1, e2 = int(m_ser.group(2)), int(m_ser.group(4))
+                e_lo, e_hi = min(e1, e2), max(e1, e2)
+                if (target_season is None or s_val == int(target_season)) and 1 <= e_lo <= e_hi <= 500:
+                    return set(range(e_lo, e_hi + 1))
+            except (ValueError, TypeError):
+                pass
+
+        m_se = cls.RE_SEASON_EPISODE.search(scan_text)
+        if m_se and m_se.group(2):
+            try:
+                s_val = int(m_se.group(1))
+                ep_val = int(m_se.group(2))
+                if (target_season is None or s_val == int(target_season)) and 1 <= ep_val <= 500:
+                    return {ep_val}
+            except (ValueError, TypeError):
+                pass
+
+        return set()

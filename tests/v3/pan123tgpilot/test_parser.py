@@ -440,6 +440,39 @@ https://www.123865.com/s/b222-2222?pwd=efgh"""
         self.assertTrue(self.parser.matches_subscribe_rule(p_zyl_e05, r3))
         self.assertFalse(self.parser.matches_subscribe_rule(p_zyl_e10, r3))
 
+    def test_build_subscribe_search_queries_and_extract_covered_episodes(self):
+        """验证多级订阅检索词构造（带季数优先、单集精准、纯片名兜底）及集数提取"""
+        r_season = self.parser.parse_subscribe_rule("后会友期 S01")
+        self.assertEqual(
+            self.parser.build_subscribe_search_queries(r_season),
+            ["后会友期 S01", "后会友期"],
+        )
+        r_ep = self.parser.parse_subscribe_rule("后会友期 S01E03")
+        self.assertEqual(
+            self.parser.build_subscribe_search_queries(r_ep),
+            ["后会友期 S01 E03", "后会友期 S01E03", "后会友期 S01", "后会友期"],
+        )
+        r_plain = self.parser.parse_subscribe_rule("谷雨")
+        self.assertEqual(self.parser.build_subscribe_search_queries(r_plain), ["谷雨"])
+
+        # 单集、区间集、DB 记录兜底与季数过滤
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"season": 1, "episode": 7}, target_season=1),
+            {7},
+        )
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"season": 1, "ep_start": 1, "ep_end": 4}, target_season=1),
+            {1, 2, 3, 4},
+        )
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"media_title": "后会友期 S01E09-E10"}, target_season=1),
+            {9, 10},
+        )
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"season": 0, "episode": 5}, target_season=1),
+            set(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

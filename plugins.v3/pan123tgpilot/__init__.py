@@ -73,7 +73,7 @@ class Pan123TgPilot(_PluginBase):
     # 插件元信息
     plugin_name = "123云盘TG转存助手"
     plugin_desc = "MoviePilot V3 的 123 云盘 Telegram 频道智能转存与画质洗版助手。"
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     plugin_author = "lxj12328"
 
     # 详情页最多加载的最近记录条数 (客户端分页/排序)
@@ -1783,6 +1783,56 @@ class Pan123TgPilot(_PluginBase):
             self._is_checking = False
             self._lock.release()
 
+    def _get_saved_episodes_for_rule(self, rule: dict[str, Any]) -> dict[int, set[int]]:
+        """汇总本地库中已转存的该订阅剧集按季分组的集数集合（忽略失败记录）"""
+        saved_by_season: dict[int, set[int]] = {}
+        if not self._db or not rule:
+            return saved_by_season
+        norm_kw = str(rule.get("norm_keyword") or "")
+        kw = str(rule.get("keyword") or "").strip()
+        if not norm_kw or not kw:
+            return saved_by_season
+
+        try:
+            records = self._db.list_records(limit=200, keyword=kw, media_type="tv") or []
+        except Exception as e:
+            logger.debug(f"Pan123TgPilot 查询订阅已存剧集记录异常 ({kw}): {e}")
+            return saved_by_season
+
+        if not isinstance(records, list):
+            return saved_by_season
+
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("status") or "").strip().lower() == "failed":
+                continue
+            raw_title = str(rec.get("media_title") or rec.get("title") or "")
+            norm_title = re.sub(r"[^\w\u4e00-\u9fa5]", "", raw_title).lower()
+            if not norm_title or norm_kw not in norm_title:
+                continue
+
+            rec_season: Optional[int] = None
+            raw_s = rec.get("season")
+            if raw_s is not None:
+                try:
+                    rec_season = int(raw_s)
+                except (ValueError, TypeError):
+                    rec_season = None
+            if rec_season is None:
+                s_src = f"{raw_title} {rec.get('media_key') or ''}"
+                m_s = re.search(r"S(\d{1,2})", s_src, re.IGNORECASE)
+                if m_s:
+                    rec_season = int(m_s.group(1))
+            if rec_season is None:
+                continue
+
+            eps = TgMessageParser.extract_covered_episodes(rec, target_season=rec_season)
+            if eps:
+                saved_by_season.setdefault(rec_season, set()).update(eps)
+
+        return saved_by_season
+
     def execute_search_subscribes(self) -> dict[str, Any]:
         """检索所有已配置 TG 频道的历史消息，按片名订阅规则精准补全缺失电影/剧集集数"""
         if not self._client or not self._watcher or not self._db:
@@ -1811,39 +1861,136 @@ class Pan123TgPilot(_PluginBase):
         seen_msg_keys: set[tuple[str, str]] = set()
         for rule in rules:
             kw = rule["keyword"]
+            queries = TgMessageParser.build_subscribe_search_queries(rule)
+            saved_by_season = self._get_saved_episodes_for_rule(rule)
+
             for ch in self._tg_channels:
                 if self._stop_event.is_set():
                     break
-                try:
-                    hits = self._watcher.search_channel_messages(
-                        ch,
-                        kw,
-                        max_pages=max_pages,
-                        stop_event=self._stop_event,
-                    )
-                except Exception as e:
-                    logger.warning(f"Pan123TgPilot 检索频道 {ch} 关键词「{kw}」异常: {e}")
-                    continue
 
-                for m_id, m_text in hits:
-                    msg_uid = (self._normalize_channel_key(ch), str(m_id))
-                    if msg_uid in seen_msg_keys:
-                        continue
-                    parsed = TgMessageParser.parse_message(text=m_text, msg_id=str(m_id), channel=ch)
-                    if not parsed or not TgMessageParser.matches_subscribe_rule(parsed, rule):
-                        continue
-                    seen_msg_keys.add(msg_uid)
-                    stats["messages_matched"] += 1
+                chan_hits: dict[str, str] = {}
+                hit_cap_reached = False
+                for q in queries:
+                    if self._stop_event.is_set():
+                        break
                     try:
-                        status, job = self._prepare_message(channel=ch, msg_id=str(m_id), raw_text=m_text)
+                        hits = self._watcher.search_channel_messages(
+                            ch,
+                            q,
+                            max_pages=max_pages,
+                            stop_event=self._stop_event,
+                        )
                     except Exception as e:
-                        logger.error(f"Pan123TgPilot 订阅预处理消息异常 ({ch}/{m_id}): {e}")
-                        stats["failed"] += 1
+                        logger.warning(f"Pan123TgPilot 检索频道 {ch} 关键词「{q}」异常: {e}")
                         continue
-                    if job is not None:
-                        jobs.append(job)
-                    elif status == "skipped":
-                        stats["skipped"] += 1
+                    if len(hits) >= 20:
+                        hit_cap_reached = True
+                    for m_id, m_text in hits:
+                        mid_str = str(m_id)
+                        if mid_str not in chan_hits:
+                            chan_hits[mid_str] = m_text
+
+                found_by_season: dict[int, set[int]] = {}
+
+                def _process_channel_hits(hit_pairs: list[tuple[str, str]]) -> None:
+                    sorted_pairs = sorted(
+                        hit_pairs,
+                        key=lambda pair: (0, int(pair[0])) if str(pair[0]).isdigit() else (1, str(pair[0])),
+                    )
+                    for m_id, m_text in sorted_pairs:
+                        msg_uid = (self._normalize_channel_key(ch), str(m_id))
+                        if msg_uid in seen_msg_keys:
+                            continue
+                        parsed = TgMessageParser.parse_message(text=m_text, msg_id=str(m_id), channel=ch)
+                        if not parsed or not TgMessageParser.matches_subscribe_rule(parsed, rule):
+                            continue
+                        seen_msg_keys.add(msg_uid)
+                        stats["messages_matched"] += 1
+
+                        if parsed.get("media_type") == "tv":
+                            p_season = parsed.get("season")
+                            if p_season is not None:
+                                try:
+                                    s_int = int(p_season)
+                                    eps = TgMessageParser.extract_covered_episodes(parsed, target_season=s_int)
+                                    if eps:
+                                        found_by_season.setdefault(s_int, set()).update(eps)
+                                except (ValueError, TypeError):
+                                    pass
+
+                        try:
+                            status, job = self._prepare_message(channel=ch, msg_id=str(m_id), raw_text=m_text)
+                        except Exception as e:
+                            logger.error(f"Pan123TgPilot 订阅预处理消息异常 ({ch}/{m_id}): {e}")
+                            stats["failed"] += 1
+                            continue
+                        if job is not None:
+                            jobs.append(job)
+                        elif status == "skipped":
+                            stats["skipped"] += 1
+
+                _process_channel_hits(list(chan_hits.items()))
+
+                has_explicit_ep_range = rule.get("ep_start") is not None and rule.get("ep_end") is not None
+                if not self._stop_event.is_set() and (hit_cap_reached or has_explicit_ep_range):
+                    target_season: Optional[int] = None
+                    if rule.get("season") is not None:
+                        target_season = int(rule["season"])
+                    elif 1 in found_by_season or 1 in saved_by_season:
+                        target_season = 1
+                    else:
+                        target_season = next(
+                            (s for s in sorted(set(found_by_season) | set(saved_by_season)) if s > 0),
+                            None,
+                        )
+
+                    if target_season is not None and target_season > 0:
+                        known_eps = set(saved_by_season.get(target_season, set())) | set(
+                            found_by_season.get(target_season, set())
+                        )
+                        if rule.get("ep_start") is not None:
+                            w1 = int(rule["ep_start"])
+                            w2 = int(rule.get("ep_end") or w1)
+                            missing_eps = [ep for ep in range(min(w1, w2), max(w1, w2) + 1) if ep not in known_eps]
+                        elif known_eps:
+                            max_ep = max(known_eps)
+                            missing_eps = [ep for ep in range(1, max_ep) if ep not in known_eps]
+                        else:
+                            missing_eps = []
+
+                        if missing_eps:
+                            chase_eps = missing_eps[:15]
+                            logger.info(
+                                f"Pan123TgPilot 频道 {ch}「{kw} S{target_season:02d}」触及搜索上限或指定缺集，"
+                                f"启动缺失单集精准追搜 ({len(chase_eps)} 集): {chase_eps}"
+                            )
+                            for ep in chase_eps:
+                                if self._stop_event.is_set():
+                                    break
+                                q_spaced = f"{kw} S{target_season:02d} E{ep:02d}"
+                                try:
+                                    hits_ep = self._watcher.search_channel_messages(
+                                        ch,
+                                        q_spaced,
+                                        max_pages=1,
+                                        stop_event=self._stop_event,
+                                    )
+                                    _process_channel_hits(hits_ep)
+                                except Exception as e:
+                                    logger.warning(f"Pan123TgPilot 追搜缺集异常 ({ch}/{q_spaced}): {e}")
+
+                                if ep not in found_by_season.get(target_season, set()) and not self._stop_event.is_set():
+                                    q_compact = f"{kw} S{target_season:02d}E{ep:02d}"
+                                    try:
+                                        hits_ep2 = self._watcher.search_channel_messages(
+                                            ch,
+                                            q_compact,
+                                            max_pages=1,
+                                            stop_event=self._stop_event,
+                                        )
+                                        _process_channel_hits(hits_ep2)
+                                    except Exception as e:
+                                        logger.warning(f"Pan123TgPilot 追搜缺集异常 ({ch}/{q_compact}): {e}")
 
         # 批内去重，避免多频道/多条同资源重复转存
         best_jobs: dict[str, dict] = {}

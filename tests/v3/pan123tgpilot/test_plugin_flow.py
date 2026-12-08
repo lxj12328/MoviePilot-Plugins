@@ -844,6 +844,86 @@ S05E217 4K WEB-DL H.265
             self.assertEqual(set(api_res.keys()), {"success", "message", "data"})
             mock_inst.start.assert_called_once()
 
+    def test_subscribe_search_season_query_and_22_cap_missing_episode_chase(self):
+        """验证带季数规则优先携带 S01 检索，且命中 t.me/s 22 条上限截断时自动追搜缺失单集"""
+        kv_store: dict = {}
+        self.plugin.get_data = lambda k: kv_store.get(k)
+        self.plugin.save_data = lambda k, v: kv_store.__setitem__(k, v)
+
+        self.plugin.init_plugin(
+            {
+                "enabled": True,
+                "pan123_token": "tok",
+                "tg_channels": "@Pan123Movie",
+                "tv_target_dir_id": "2002",
+                "movie_target_dir_id": "2001",
+                "subscribe_keywords": "后会友期 S01",
+                "subscribe_search_max_pages": 5,
+            }
+        )
+        saved_keys = {f"tv_后会友期_S01E{ep:02d}" for ep in range(7, 15)}
+        saved_records = [
+            {"media_title": f"后会友期 S01E{ep:02d}", "season": 1, "episode": ep, "status": "saved"}
+            for ep in range(7, 15)
+        ]
+
+        self.plugin._db = MagicMock()
+        self.plugin._db.get_record_by_link.return_value = None
+        self.plugin._db.has_link_processed.return_value = False
+        self.plugin._db.get_record_by_media_key.side_effect = (
+            lambda media_key="", **kw: {"id": 1, "media_key": media_key, "quality_score": 130}
+            if media_key in saved_keys
+            else None
+        )
+        self.plugin._db.count_records.return_value = len(saved_records)
+        self.plugin._db.list_records.return_value = saved_records
+        self.plugin._db.list_channels.return_value = ["@Pan123Movie"]
+
+        self.plugin._client = MagicMock()
+        self.plugin._client.inspect_share_tree.return_value = (False, None, "skip")
+        self.plugin._client.save_share_link.return_value = (True, "9001", "ok")
+
+        # 模拟 t.me/s 单次搜索触及 20+ 条上限（仅返回 S01E07..E14 + 填充消息，漏掉 E01..E06）
+        season_hits = [
+            (str(2000 + ep), f"后会友期 (2026) S01 E{ep:02d}\n🔗 https://www.123pan.com/s/hhyq{ep:02d}-1111")
+            for ep in range(7, 15)
+        ] + [
+            (str(3000 + i), f"路人剧{i} (2026) S01E01\n📖 简介：提及后会友期\n🔗 https://www.123pan.com/s/ns{i}-1111")
+            for i in range(12)
+        ]
+        plain_hits = [
+            (str(1000 + ep), f"后会友期 (2026) S00 E{ep:02d}\n🔗 https://www.123pan.com/s/s00e{ep:02d}-1111")
+            for ep in range(1, 13)
+        ] + season_hits[:10]
+
+        queried_keywords: list[str] = []
+
+        def fake_search(channel, keyword, max_pages=3, stop_event=None, page_delay=0.6):
+            queried_keywords.append(keyword)
+            if keyword == "后会友期 S01":
+                return season_hits
+            if keyword == "后会友期":
+                return plain_hits
+            if keyword == "后会友期 S01 E01":
+                return [("169974", "后会友期 (2026) S01 E01\n🔗 https://www.123pan.com/s/key1-1111")]
+            if keyword == "后会友期 S01 E02":
+                return [("169975", "后会友期 (2026) S01 E02\n🔗 https://www.123pan.com/s/key2-1111")]
+            return []
+
+        self.plugin._watcher = MagicMock()
+        self.plugin._watcher.search_channel_messages.side_effect = fake_search
+
+        res = self.plugin.execute_search_subscribes()
+        self.assertTrue(res["success"])
+        self.assertEqual(queried_keywords[0], "后会友期 S01")
+        self.assertIn("后会友期 S01 E01", queried_keywords)
+        self.assertIn("后会友期 S01 E02", queried_keywords)
+        self.assertEqual(res["stats"]["transferred"], 2)
+        saved_keys_called = [
+            call.kwargs["share_key"] for call in self.plugin._client.save_share_link.call_args_list
+        ]
+        self.assertEqual(saved_keys_called, ["key1-1111", "key2-1111"])
+
 
 if __name__ == "__main__":
     unittest.main()
