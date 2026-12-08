@@ -1390,7 +1390,7 @@ class TgMessageParser:
         if ep_start is not None and ep_end is not None:
             try:
                 e1, e2 = int(ep_start), int(ep_end)
-                if 1 <= e1 <= e2 <= 500:
+                if 1 <= e1 <= e2 <= 2000:
                     return set(range(e1, e2 + 1))
             except (ValueError, TypeError):
                 pass
@@ -1399,7 +1399,7 @@ class TgMessageParser:
         if ep_single is not None:
             try:
                 ep_val = int(ep_single)
-                if 1 <= ep_val <= 500:
+                if 1 <= ep_val <= 2000:
                     return {ep_val}
             except (ValueError, TypeError):
                 pass
@@ -1414,7 +1414,7 @@ class TgMessageParser:
                 s_val = int(m_ser.group(1))
                 e1, e2 = int(m_ser.group(2)), int(m_ser.group(4))
                 e_lo, e_hi = min(e1, e2), max(e1, e2)
-                if (target_season is None or s_val == int(target_season)) and 1 <= e_lo <= e_hi <= 500:
+                if (target_season is None or s_val == int(target_season)) and 1 <= e_lo <= e_hi <= 2000:
                     return set(range(e_lo, e_hi + 1))
             except (ValueError, TypeError):
                 pass
@@ -1424,9 +1424,21 @@ class TgMessageParser:
             try:
                 s_val = int(m_se.group(1))
                 ep_val = int(m_se.group(2))
-                if (target_season is None or s_val == int(target_season)) and 1 <= ep_val <= 500:
+                if (target_season is None or s_val == int(target_season)) and 1 <= ep_val <= 2000:
                     return {ep_val}
             except (ValueError, TypeError):
                 pass
 
         return set()
+
+    @classmethod
+    def format_episode_queries(cls, keyword: str, season: int, episode: int) -> List[str]:
+        """构造单集精准检索词列表，兼容两位集号 (E01) 与长剧三位及以上集号 (E100/第100集)"""
+        kw = str(keyword or "").strip()
+        if not kw or int(episode) <= 0:
+            return []
+        s_tag = f"S{int(season):02d}"
+        ep = int(episode)
+        if ep < 100:
+            return [f"{kw} {s_tag} E{ep:02d}", f"{kw} {s_tag}E{ep:02d}"]
+        return [f"{kw} {s_tag} E{ep:03d}", f"{kw} {s_tag}E{ep:03d}", f"{kw} 第{ep}集"]

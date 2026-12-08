@@ -472,6 +472,23 @@ https://www.123865.com/s/b222-2222?pwd=efgh"""
             self.parser.extract_covered_episodes({"season": 0, "episode": 5}, target_season=1),
             set(),
         )
+        # 3 位数长剧集号支持（>500 集）与格式构造
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"media_title": "海贼王 S01E100-E120"}, target_season=1),
+            set(range(100, 121)),
+        )
+        self.assertEqual(
+            self.parser.extract_covered_episodes({"season": 1, "episode": 850}, target_season=1),
+            {850},
+        )
+        self.assertEqual(
+            self.parser.format_episode_queries("后会友期", 1, 5),
+            ["后会友期 S01 E05", "后会友期 S01E05"],
+        )
+        self.assertEqual(
+            self.parser.format_episode_queries("海贼王", 1, 120),
+            ["海贼王 S01 E120", "海贼王 S01E120", "海贼王 第120集"],
+        )
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ class TestPan123TgPilotPlugin(unittest.TestCase):
         self.assertEqual(services[0]["id"], "pan123_tg_check_job")
 
         commands = self.plugin.get_command()
-        self.assertEqual(len(commands), 1)
+        self.assertEqual(len(commands), 4)
         self.assertEqual(commands[0]["cmd"], "/pan123_tg_run")
 
         apis = self.plugin.get_api()
@@ -923,6 +923,128 @@ S05E217 4K WEB-DL H.265
             call.kwargs["share_key"] for call in self.plugin._client.save_share_link.call_args_list
         ]
         self.assertEqual(saved_keys_called, ["key1-1111", "key2-1111"])
+
+    def test_tg_remote_commands_sub_del_run(self):
+        """验证 TG 远程命令 /pan123_sub、/pan123_sub_del、/pan123_sub_run 持久化和后台定向触发"""
+        cmds = {c["cmd"]: c for c in self.plugin.get_command()}
+        self.assertIn("/pan123_sub", cmds)
+        self.assertIn("/pan123_sub_del", cmds)
+        self.assertIn("/pan123_sub_run", cmds)
+
+        self.plugin.init_plugin({"enabled": True, "pan123_token": "tok", "tg_channels": "@Pan123Movie"})
+        self.plugin.update_config = MagicMock()
+        self.plugin.post_message = MagicMock()
+
+        # 1. /pan123_sub 添加订阅并后台定向补缺
+        with patch("pan123tgpilot.threading.Thread") as mock_thread:
+            mock_inst = MagicMock()
+            mock_thread.return_value = mock_inst
+            self.plugin.run_action(
+                "pan123_tg_sub",
+                {"arg_str": "后会友期 S01", "channel": "Telegram", "userid": "10086"},
+            )
+            self.plugin.update_config.assert_called_once()
+            saved_cfg = self.plugin.update_config.call_args.args[0]
+            self.assertIn("后会友期 S01", saved_cfg["subscribe_keywords"])
+            self.plugin.post_message.assert_called()
+            self.assertEqual(self.plugin.post_message.call_args.kwargs.get("userid"), "10086")
+            mock_inst.start.assert_called_once()
+            kwargs_t = mock_thread.call_args.kwargs["kwargs"]
+            self.assertEqual(len(kwargs_t["target_rules"]), 1)
+            self.assertEqual(kwargs_t["target_rules"][0]["keyword"], "后会友期")
+            self.assertEqual(kwargs_t["reply_userid"], "10086")
+
+        # 2. /pan123_sub 无参展示当前清单
+        self.plugin.post_message.reset_mock()
+        self.plugin.run_action("pan123_tg_sub", {"arg_str": "", "channel": "Telegram", "userid": "10086"})
+        self.assertIn("后会友期 S01", self.plugin.post_message.call_args.kwargs.get("text", ""))
+
+        # 3. /pan123_sub_del 移除订阅并持久化
+        self.plugin.update_config.reset_mock()
+        self.plugin.post_message.reset_mock()
+        self.plugin.run_action("pan123_tg_sub_del", {"arg_str": "后会友期", "channel": "Telegram", "userid": "10086"})
+        self.plugin.update_config.assert_called_once()
+        self.assertEqual(self.plugin.update_config.call_args.args[0]["subscribe_keywords"], "")
+        self.assertIn("已移除", self.plugin.post_message.call_args.kwargs.get("text", ""))
+
+        # 4. /pan123_sub_run 触发全量订阅检索
+        self.plugin.post_message.reset_mock()
+        with patch("pan123tgpilot.threading.Thread") as mock_thread:
+            mock_inst = MagicMock()
+            mock_thread.return_value = mock_inst
+            self.plugin.run_action("pan123_tg_sub_run", {"channel": "Telegram", "userid": "10086"})
+            mock_inst.start.assert_called_once()
+            self.assertEqual(mock_thread.call_args.kwargs["kwargs"]["reply_channel"], "Telegram")
+
+    def test_long_drama_collection_priority_and_negative_cache(self):
+        """验证触及 22 条上限时优先检索全集/合集打包帖，且空结果集数写入 24h 负缓存不重复请求"""
+        kv_store: dict = {}
+        self.plugin.get_data = lambda k: kv_store.get(k)
+        self.plugin.save_data = lambda k, v: kv_store.__setitem__(k, v)
+
+        self.plugin.init_plugin(
+            {
+                "enabled": True,
+                "pan123_token": "tok",
+                "tg_channels": "@Pan123Movie",
+                "tv_target_dir_id": "2002",
+                "movie_target_dir_id": "2001",
+                "subscribe_keywords": "长剧测试 S01",
+                "subscribe_chase_limit": 5,
+            }
+        )
+        saved_keys = {"tv_长剧测试_S01E05"}
+        saved_records = [{"media_title": "长剧测试 S01E05", "season": 1, "episode": 5, "status": "saved"}]
+
+        self.plugin._db = MagicMock()
+        self.plugin._db.get_record_by_link.return_value = None
+        self.plugin._db.has_link_processed.return_value = False
+        self.plugin._db.get_record_by_media_key.side_effect = (
+            lambda media_key="", **kw: {"id": 1, "media_key": media_key, "quality_score": 130}
+            if media_key in saved_keys
+            else None
+        )
+        self.plugin._db.count_records.return_value = 1
+        self.plugin._db.list_records.return_value = saved_records
+        self.plugin._db.list_channels.return_value = ["@Pan123Movie"]
+
+        self.plugin._client = MagicMock()
+        self.plugin._client.inspect_share_tree.return_value = (False, None, "skip")
+        self.plugin._client.save_share_link.return_value = (True, "9500", "ok")
+
+        # 20 条上限结果仅包含 E05；全集帖覆盖 E01-E03；E04 频道内不存在（触发 24h 负缓存）
+        cap_hits = [
+            ("5001", "长剧测试 (2026) S01 E05\n🔗 https://www.123pan.com/s/cj05-1111")
+        ] + [
+            (str(5100 + i), f"无关剧{i} (2026) S01E01\n📖 简介：提及长剧测试\n🔗 https://www.123pan.com/s/x{i}-1111")
+            for i in range(19)
+        ]
+
+        queried: list[str] = []
+
+        def fake_search(channel, keyword, max_pages=3, stop_event=None, page_delay=0.6):
+            queried.append(keyword)
+            if keyword in ("长剧测试 S01", "长剧测试"):
+                return cap_hits
+            if keyword == "长剧测试 全集":
+                return [("6001", "长剧测试 (2026) S01E01-E03\n🔗 https://www.123pan.com/s/cjpack-1111")]
+            return []
+
+        self.plugin._watcher = MagicMock()
+        self.plugin._watcher.search_channel_messages.side_effect = fake_search
+
+        res1 = self.plugin.execute_search_subscribes()
+        self.assertTrue(res1["success"])
+        self.assertEqual(res1["stats"]["transferred"], 1)
+        self.assertIn("长剧测试 全集", queried)
+        # E01-E03 已被全集帖覆盖，不应再单独追搜 E01/E02/E03，仅追搜未命中的 E04
+        self.assertNotIn("长剧测试 S01 E01", queried)
+        self.assertIn("长剧测试 S01 E04", queried)
+
+        # 第二轮执行：E04 已在 24h 负缓存中，不应再次追搜 E04
+        queried.clear()
+        self.plugin.execute_search_subscribes()
+        self.assertNotIn("长剧测试 S01 E04", queried)
 
 
 if __name__ == "__main__":

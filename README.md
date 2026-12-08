@@ -11,7 +11,7 @@
 | 插件名称 (Plugin Name) | 目录位置 (Directory) | 版本 (Version) | 功能简介 (Description) | 状态 (Status) |
 | :--- | :--- | :--- | :--- | :--- |
 | **123云盘助手 (Pan123Pilot)** | [`plugins.v3/pan123pilot/`](./plugins.v3/pan123pilot/README.md) | `1.5.3` | 123云盘助手：Web原生秒传与直填Token、单飞并发互斥锁与C级file_digest极速单哈希计算、正片优先调度与Web S3伴生小文件分片上传、正片与刮削伴生文件全量Symedia Webhook实时联动、伴生文件与qB任务解耦隔离、交互式分页看板(首页/上下页/页码直跳/正片与伴生分类筛选)与/records检索、影视多级目录级联同步、精准做种达标判定、qB状态标签联动与紧急空间腾退机制 | 活跃 (Active) |
-| **123云盘TG转存助手 (Pan123TgPilot)** | [`plugins.v3/pan123tgpilot/`](./plugins.v3/pan123tgpilot/README.md) | `1.6.1` | 123云盘 Telegram 频道与论坛智能转存及画质洗版助手：手动粘贴分享链接/秒传码即时识别转存、片名订阅季集多级检索(`?q=`)与22条上限触顶自动缺集追搜(兼容同步MP宿主订阅)、持久化游标 + `?before=` 自动翻页与一键历史回溯(Zero-Miss)、两层 `MetaInfo` + 分享文件树校准架构、网页端逐行/按频道/全量记录清理与重扫、pan1.me 板块监控与三级并发防风控转存 | 活跃 (Active) |
+| **123云盘TG转存助手 (Pan123TgPilot)** | [`plugins.v3/pan123tgpilot/`](./plugins.v3/pan123tgpilot/README.md) | `1.6.2` | 123云盘 Telegram 频道与论坛智能转存及画质洗版助手：TG 远程命令 (`/pan123_sub`) 直接加订阅后台补缺、手动粘贴分享链接/秒传码即时识别转存、片名订阅季集多级检索 + 全集/合集优先与百集长剧断点续追、持久化游标 + `?before=` 自动翻页与一键历史回溯(Zero-Miss)、两层 `MetaInfo` + 分享文件树校准架构、网页端记录清理与重扫、pan1.me 板块监控与三级并发防风控转存 | 活跃 (Active) |
 
 > 💡 **提示**：每当新增或更新插件工具时，请同步更新此表格，确保项目工具目录与功能状态清晰可查。
 

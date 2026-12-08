@@ -73,7 +73,7 @@ class Pan123TgPilot(_PluginBase):
     # 插件元信息
     plugin_name = "123云盘TG转存助手"
     plugin_desc = "MoviePilot V3 的 123 云盘 Telegram 频道智能转存与画质洗版助手。"
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.2"
     plugin_author = "lxj12328"
 
     # 详情页最多加载的最近记录条数 (客户端分页/排序)
@@ -138,6 +138,9 @@ class Pan123TgPilot(_PluginBase):
         self._sync_mp_subscribes: bool = False
         self._subscribe_search_max_pages: int = 3
         self._subscribe_search_interval_hours: int = 0
+        self._subscribe_chase_limit: int = 15
+        self._subscribe_miss_cache: dict[str, float] = {}
+        self._last_config: dict[str, Any] = {}
 
         self._lock = threading.Lock()
         self._is_checking: bool = False
@@ -165,9 +168,34 @@ class Pan123TgPilot(_PluginBase):
         except Exception as e:
             logger.error(f"Pan123TgPilot 发送通知失败: {e}")
 
+    def _reply_message(self, title: str, text: str, channel: Any = None, userid: Any = None) -> None:
+        """向发起远程命令的用户/渠道直接发送交互回执（不受 notify_enabled 静默开关限制）"""
+        if not hasattr(self, "post_message"):
+            return
+        kwargs: dict[str, Any] = {"title": title, "text": text}
+        if channel is not None:
+            kwargs["channel"] = channel
+        if userid is not None:
+            kwargs["userid"] = userid
+        try:
+            self.post_message(**kwargs)
+        except TypeError:
+            try:
+                self.post_message(title=title, text=text)
+            except TypeError:
+                try:
+                    self.post_message(text=f"【{title}】\n{text}")
+                except Exception as e:
+                    logger.error(f"Pan123TgPilot 发送命令回执失败: {e}")
+            except Exception as e:
+                logger.error(f"Pan123TgPilot 发送命令回执失败: {e}")
+        except Exception as e:
+            logger.error(f"Pan123TgPilot 发送命令回执失败: {e}")
+
     def init_plugin(self, config: dict | None = None) -> None:
         """读取配置并初始化插件运行时状态，必须支持重复调用"""
         config = config or {}
+        self._last_config = dict(config)
         self._enabled = bool(config.get("enabled"))
         self._auth_token = str(config.get("pan123_token") or "").strip()
 
@@ -238,6 +266,25 @@ class Pan123TgPilot(_PluginBase):
             self._subscribe_search_interval_hours = max(0, min(168, sih))
         except (ValueError, TypeError):
             self._subscribe_search_interval_hours = 0
+        try:
+            scl = int(config.get("subscribe_chase_limit") if config.get("subscribe_chase_limit") is not None else 15)
+            self._subscribe_chase_limit = max(0, min(100, scl))
+        except (ValueError, TypeError):
+            self._subscribe_chase_limit = 15
+
+        self._subscribe_miss_cache = {}
+        if hasattr(self, "get_data"):
+            try:
+                raw_mc = self.get_data("subscribe_ep_miss_cache")
+                if isinstance(raw_mc, dict):
+                    now_ts = time.time()
+                    self._subscribe_miss_cache = {
+                        str(k): float(v)
+                        for k, v in raw_mc.items()
+                        if isinstance(v, (int, float)) and (now_ts - float(v)) < 86400
+                    }
+            except Exception:
+                pass
 
         try:
             self._check_interval = max(1, int(config.get("check_interval") or 10))
@@ -455,14 +502,185 @@ class Pan123TgPilot(_PluginBase):
                 "desc": "立即运行一次 123云盘TG转存巡检",
                 "category": "插件命令",
                 "data": {"action": "pan123_tg_run"},
-            }
+            },
+            {
+                "cmd": "/pan123_sub",
+                "event": EventType.PluginAction,
+                "desc": "添加影视订阅并立即后台检索补缺 (例: /pan123_sub 片名 S01)",
+                "category": "插件命令",
+                "data": {"action": "pan123_tg_sub"},
+            },
+            {
+                "cmd": "/pan123_sub_del",
+                "event": EventType.PluginAction,
+                "desc": "移除指定影视订阅名称 (例: /pan123_sub_del 片名)",
+                "category": "插件命令",
+                "data": {"action": "pan123_tg_sub_del"},
+            },
+            {
+                "cmd": "/pan123_sub_run",
+                "event": EventType.PluginAction,
+                "desc": "立即后台检索全部订阅并补全缺失集数",
+                "category": "插件命令",
+                "data": {"action": "pan123_tg_sub_run"},
+            },
         ]
 
-    def run_action(self, action: str) -> None:
-        """处理插件动作"""
+    def _persist_subscribe_keywords(self) -> None:
+        """将内存中的订阅规则回写持久化到插件配置 subscribe_keywords"""
+        self._subscribe_keywords_raw = "\n".join(
+            str(r.get("raw") or "").strip() for r in (self._subscribe_rules or []) if str(r.get("raw") or "").strip()
+        )
+        cfg: dict[str, Any] = {}
+        if self._last_config:
+            cfg = dict(self._last_config)
+        elif hasattr(self, "get_config"):
+            try:
+                got = self.get_config()
+                if isinstance(got, dict):
+                    cfg = dict(got)
+            except Exception:
+                cfg = {}
+        cfg["subscribe_keywords"] = self._subscribe_keywords_raw
+        self._last_config = cfg
+        if hasattr(self, "update_config"):
+            try:
+                self.update_config(dict(cfg))
+            except Exception as e:
+                logger.warning(f"Pan123TgPilot 持久化订阅列表异常: {e}")
+
+    def run_action(self, action: str, event_data: Optional[dict[str, Any]] = None) -> None:
+        """处理插件远程命令动作"""
+        data = event_data or {}
+        channel = data.get("channel")
+        userid = data.get("userid")
+        arg_str = str(data.get("arg_str") or data.get("args") or "").strip()
+
         if action == "pan123_tg_run":
             logger.info("Pan123TgPilot 收到远程命令 pan123_tg_run，立即在后台启动全量巡检...")
             threading.Thread(target=self._service_check_channels, daemon=True).start()
+            return
+
+        if action == "pan123_tg_sub":
+            if not arg_str:
+                cur_lines = [f"• {r.get('raw')}" for r in (self._subscribe_rules or []) if r.get("raw")]
+                list_text = "\n".join(cur_lines) if cur_lines else "（当前暂无自定义订阅名称）"
+                self._reply_message(
+                    "📌 123云盘TG订阅补缺列表",
+                    f"{list_text}\n\n"
+                    f"用法示例：\n"
+                    f"/pan123_sub 后会友期 S01\n"
+                    f"/pan123_sub 凡人修仙传 S01E01-E50\n"
+                    f"/pan123_sub_del 片名\n"
+                    f"/pan123_sub_run (立即检索全部订阅)",
+                    channel=channel,
+                    userid=userid,
+                )
+                return
+
+            parsed_rules: list[dict[str, Any]] = []
+            for seg in re.split(r"[\r\n,，]+", arg_str):
+                r = TgMessageParser.parse_subscribe_rule(seg.strip())
+                if r:
+                    parsed_rules.append(r)
+
+            if not parsed_rules:
+                self._reply_message(
+                    "⚠️ 订阅格式无效",
+                    "请传入有效的片名或季集规则，例如：/pan123_sub 后会友期 S01",
+                    channel=channel,
+                    userid=userid,
+                )
+                return
+
+            existing_keys = {
+                (r.get("norm_keyword"), r.get("season"), r.get("ep_start"), r.get("ep_end"))
+                for r in (self._subscribe_rules or [])
+            }
+            added_names: list[str] = []
+            for r in parsed_rules:
+                r_key = (r.get("norm_keyword"), r.get("season"), r.get("ep_start"), r.get("ep_end"))
+                if r_key not in existing_keys:
+                    self._subscribe_rules.append(r)
+                    existing_keys.add(r_key)
+                    added_names.append(r["raw"])
+            if added_names:
+                self._persist_subscribe_keywords()
+
+            target_desc = "、".join(r["raw"] for r in parsed_rules)
+            status_note = f"已新增订阅：{', '.join(added_names)}" if added_names else f"订阅已存在，直接触发补缺：{target_desc}"
+            self._reply_message(
+                "✅ 已接收订阅补缺任务",
+                f"{status_note}\n正在后台检索已监控频道并补全缺失集数，完成后将发送结果回执...",
+                channel=channel,
+                userid=userid,
+            )
+            logger.info(f"Pan123TgPilot 收到 TG 命令 /pan123_sub [{target_desc}]，后台定向启动补缺...")
+            threading.Thread(
+                target=self._service_search_subscribes,
+                kwargs={
+                    "target_rules": parsed_rules,
+                    "reply_channel": channel,
+                    "reply_userid": userid,
+                },
+                daemon=True,
+            ).start()
+            return
+
+        if action == "pan123_tg_sub_del":
+            if not arg_str:
+                self._reply_message(
+                    "ℹ️ 用法提示",
+                    "请指定要移除的订阅片名，例如：/pan123_sub_del 后会友期",
+                    channel=channel,
+                    userid=userid,
+                )
+                return
+            norm_target = re.sub(r"[^\w\u4e00-\u9fa5]", "", arg_str).lower()
+            kept: list[dict[str, Any]] = []
+            removed: list[str] = []
+            for r in (self._subscribe_rules or []):
+                raw_val = str(r.get("raw") or "")
+                raw_norm = re.sub(r"[^\w\u4e00-\u9fa5]", "", raw_val).lower()
+                if (
+                    raw_val.strip().lower() == arg_str.lower()
+                    or str(r.get("norm_keyword") or "") == norm_target
+                    or raw_norm == norm_target
+                ):
+                    removed.append(raw_val)
+                else:
+                    kept.append(r)
+            if removed:
+                self._subscribe_rules = kept
+                self._persist_subscribe_keywords()
+                self._reply_message(
+                    "🗑 已移除订阅",
+                    f"已移除：{', '.join(removed)}\n当前剩余订阅 {len(kept)} 条。",
+                    channel=channel,
+                    userid=userid,
+                )
+            else:
+                self._reply_message(
+                    "ℹ️ 未找到匹配订阅",
+                    f"当前订阅列表中未找到「{arg_str}」。发送 /pan123_sub 可查看当前清单。",
+                    channel=channel,
+                    userid=userid,
+                )
+            return
+
+        if action == "pan123_tg_sub_run":
+            self._reply_message(
+                "🔍 已启动全部订阅补缺",
+                "正在后台检索全部影视订阅并补全缺失集数，完成后将发送结果回执...",
+                channel=channel,
+                userid=userid,
+            )
+            logger.info("Pan123TgPilot 收到 TG 命令 /pan123_sub_run，后台启动全量订阅检索...")
+            threading.Thread(
+                target=self._service_search_subscribes,
+                kwargs={"reply_channel": channel, "reply_userid": userid},
+                daemon=True,
+            ).start()
 
     def get_state(self) -> bool:
         """返回插件是否启用"""
@@ -1767,18 +1985,44 @@ class Pan123TgPilot(_PluginBase):
                 deduped.append(r)
         return deduped
 
-    def _service_search_subscribes(self) -> None:
+    def _service_search_subscribes(
+        self,
+        target_rules: Optional[list[dict[str, Any]]] = None,
+        reply_channel: Any = None,
+        reply_userid: Any = None,
+    ) -> None:
         """定时或后台执行片名订阅检索与缺失集数补全"""
         if not self._enabled:
             return
         if not self._lock.acquire(blocking=False):
             logger.warning("Pan123TgPilot 上一次巡检或补缺任务仍在进行中，跳过本次订阅检索")
+            if reply_channel is not None or reply_userid is not None:
+                self._reply_message(
+                    "⏳ 订阅补缺排队提示",
+                    "当前已有巡检或补缺任务正在执行中，请稍后再试。",
+                    channel=reply_channel,
+                    userid=reply_userid,
+                )
             return
         try:
             self._is_checking = True
-            self.execute_search_subscribes()
+            res = self.execute_search_subscribes(target_rules=target_rules)
+            if reply_channel is not None or reply_userid is not None:
+                self._reply_message(
+                    "📌 123云盘订阅补缺结果",
+                    str(res.get("msg") or "执行完成"),
+                    channel=reply_channel,
+                    userid=reply_userid,
+                )
         except Exception as e:
             logger.error(f"Pan123TgPilot 订阅检索调度异常: {e}")
+            if reply_channel is not None or reply_userid is not None:
+                self._reply_message(
+                    "❌ 订阅补缺异常",
+                    f"执行出错：{e}",
+                    channel=reply_channel,
+                    userid=reply_userid,
+                )
         finally:
             self._is_checking = False
             self._lock.release()
@@ -1833,14 +2077,14 @@ class Pan123TgPilot(_PluginBase):
 
         return saved_by_season
 
-    def execute_search_subscribes(self) -> dict[str, Any]:
+    def execute_search_subscribes(self, target_rules: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
         """检索所有已配置 TG 频道的历史消息，按片名订阅规则精准补全缺失电影/剧集集数"""
         if not self._client or not self._watcher or not self._db:
             return {"success": False, "msg": "插件未完成初始化或缺少配置"}
         if not self._tg_channels:
             return {"success": True, "msg": "未配置监控 TG 频道", "stats": {}}
 
-        rules = self._collect_active_subscribe_rules()
+        rules = list(target_rules) if target_rules else self._collect_active_subscribe_rules()
         if not rules:
             return {"success": True, "msg": "未配置任何影视订阅名称", "stats": {}}
 
@@ -1931,8 +2175,26 @@ class Pan123TgPilot(_PluginBase):
 
                 _process_channel_hits(list(chan_hits.items()))
 
+                # 若触及 Telegram t.me/s 单词 22 条硬上限，先追搜「全集 / 合集」打包帖以一次性覆盖长剧
+                if hit_cap_reached and not self._stop_event.is_set():
+                    for pack_suffix in ("全集", "合集"):
+                        if self._stop_event.is_set():
+                            break
+                        q_pack = f"{kw} {pack_suffix}"
+                        try:
+                            hits_pack = self._watcher.search_channel_messages(
+                                ch,
+                                q_pack,
+                                max_pages=1,
+                                stop_event=self._stop_event,
+                            )
+                            _process_channel_hits(hits_pack)
+                        except Exception as e:
+                            logger.warning(f"Pan123TgPilot 检索合集打包帖异常 ({ch}/{q_pack}): {e}")
+
                 has_explicit_ep_range = rule.get("ep_start") is not None and rule.get("ep_end") is not None
-                if not self._stop_event.is_set() and (hit_cap_reached or has_explicit_ep_range):
+                chase_limit = max(0, min(100, int(getattr(self, "_subscribe_chase_limit", 15))))
+                if chase_limit > 0 and not self._stop_event.is_set() and (hit_cap_reached or has_explicit_ep_range):
                     target_season: Optional[int] = None
                     if rule.get("season") is not None:
                         target_season = int(rule["season"])
@@ -1958,39 +2220,46 @@ class Pan123TgPilot(_PluginBase):
                         else:
                             missing_eps = []
 
-                        if missing_eps:
-                            chase_eps = missing_eps[:15]
+                        ch_key = self._normalize_channel_key(ch)
+                        now_ts = time.time()
+                        filtered_missing: list[int] = []
+                        for ep in missing_eps:
+                            miss_key = f"{ch_key}|{rule['norm_keyword']}|S{target_season:02d}E{ep}"
+                            cached_ts = self._subscribe_miss_cache.get(miss_key)
+                            if not has_explicit_ep_range and cached_ts is not None and (now_ts - float(cached_ts)) < 86400:
+                                continue
+                            filtered_missing.append(ep)
+
+                        if filtered_missing:
+                            chase_eps = filtered_missing[:chase_limit]
                             logger.info(
                                 f"Pan123TgPilot 频道 {ch}「{kw} S{target_season:02d}」触及搜索上限或指定缺集，"
-                                f"启动缺失单集精准追搜 ({len(chase_eps)} 集): {chase_eps}"
+                                f"启动缺失单集精准追搜 ({len(chase_eps)}/{len(filtered_missing)} 集): {chase_eps}"
                             )
                             for ep in chase_eps:
                                 if self._stop_event.is_set():
                                     break
-                                q_spaced = f"{kw} S{target_season:02d} E{ep:02d}"
-                                try:
-                                    hits_ep = self._watcher.search_channel_messages(
-                                        ch,
-                                        q_spaced,
-                                        max_pages=1,
-                                        stop_event=self._stop_event,
-                                    )
-                                    _process_channel_hits(hits_ep)
-                                except Exception as e:
-                                    logger.warning(f"Pan123TgPilot 追搜缺集异常 ({ch}/{q_spaced}): {e}")
-
-                                if ep not in found_by_season.get(target_season, set()) and not self._stop_event.is_set():
-                                    q_compact = f"{kw} S{target_season:02d}E{ep:02d}"
+                                for q_ep in TgMessageParser.format_episode_queries(kw, target_season, ep):
+                                    if self._stop_event.is_set():
+                                        break
                                     try:
-                                        hits_ep2 = self._watcher.search_channel_messages(
+                                        hits_ep = self._watcher.search_channel_messages(
                                             ch,
-                                            q_compact,
+                                            q_ep,
                                             max_pages=1,
                                             stop_event=self._stop_event,
                                         )
-                                        _process_channel_hits(hits_ep2)
+                                        _process_channel_hits(hits_ep)
                                     except Exception as e:
-                                        logger.warning(f"Pan123TgPilot 追搜缺集异常 ({ch}/{q_compact}): {e}")
+                                        logger.warning(f"Pan123TgPilot 追搜缺集异常 ({ch}/{q_ep}): {e}")
+                                    if ep in found_by_season.get(target_season, set()):
+                                        break
+
+                                miss_key = f"{ch_key}|{rule['norm_keyword']}|S{target_season:02d}E{ep}"
+                                if ep not in found_by_season.get(target_season, set()):
+                                    self._subscribe_miss_cache[miss_key] = time.time()
+                                else:
+                                    self._subscribe_miss_cache.pop(miss_key, None)
 
         # 批内去重，避免多频道/多条同资源重复转存
         best_jobs: dict[str, dict] = {}
@@ -2032,6 +2301,17 @@ class Pan123TgPilot(_PluginBase):
         )
         logger.info(f"Pan123TgPilot {summary_text}")
         if hasattr(self, "save_data"):
+            try:
+                now_ts = time.time()
+                pruned_miss = {
+                    k: v
+                    for k, v in (self._subscribe_miss_cache or {}).items()
+                    if isinstance(v, (int, float)) and (now_ts - float(v)) < 86400
+                }
+                self._subscribe_miss_cache = pruned_miss
+                self.save_data("subscribe_ep_miss_cache", pruned_miss)
+            except Exception:
+                pass
             try:
                 self.save_data(
                     "subscribe_search_last_result",
@@ -2212,14 +2492,21 @@ class Pan123TgPilot(_PluginBase):
                     "每个订阅词在单频道内最多向后检索页数 (1-10，默认 3 页 ≈ 60 条历史命中)",
                     type="number",
                     placeholder="3",
-                )], md=6),
+                )], md=4),
+                col([fld(
+                    "subscribe_chase_limit",
+                    "单轮缺失单集追搜上限",
+                    "触及 TG 22 条上限时每轮自动追搜缺集数 (0-100，默认 15；百集长剧可分轮续追并带 24h 空结果负缓存；亦可在 TG 发 /pan123_sub 片名 直接触发)",
+                    type="number",
+                    placeholder="15",
+                )], md=4),
                 col([fld(
                     "subscribe_search_interval_hours",
                     "定时自动检索周期 (小时)",
                     "0 = 仅手动触发（默认）；填 N (如 6 或 12) 则每 N 小时自动检索补缺一次",
                     type="number",
                     placeholder="0",
-                )], md=6),
+                )], md=4),
             ]},
         ])
 
@@ -2329,6 +2616,7 @@ class Pan123TgPilot(_PluginBase):
             "sync_mp_subscribes": False,
             "search_subscribes_on_save": False,
             "subscribe_search_max_pages": 3,
+            "subscribe_chase_limit": 15,
             "subscribe_search_interval_hours": 0,
             "pan1me_enabled": False,
             "pan1me_url": "https://pan1.me",
@@ -3499,3 +3787,5 @@ def pan123_tg_on_action(event: Event) -> None:
     action = event_data.get("action")
     if action == "pan123_tg_run":
         _plugin_instance.run_action(action)
+    elif action in ("pan123_tg_sub", "pan123_tg_sub_del", "pan123_tg_sub_run"):
+        _plugin_instance.run_action(action, event_data)
