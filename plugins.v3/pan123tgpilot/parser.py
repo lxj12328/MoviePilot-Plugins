@@ -1076,6 +1076,12 @@ class TgMessageParser:
 
         title = str(updated.get("title") or "")
         year = str(updated.get("year") or "")
+        if not title or title == "未知影视" or not year:
+            inf_title, inf_year = cls._infer_title_and_year_from_files(files)
+            if (not title or title == "未知影视") and inf_title and inf_title != "未知影视":
+                title = inf_title
+            if not year and inf_year:
+                year = inf_year
         tmdb_id = updated.get("tmdb_id")
         display_title = title
         if media_type == "tv" and ep_tag:
@@ -1120,6 +1126,8 @@ class TgMessageParser:
 
         updated.update(
             {
+                "title": title,
+                "year": year,
                 "media_key": media_key,
                 "display_title": display_title,
                 "media_title": display_title,
@@ -1140,3 +1148,195 @@ class TgMessageParser:
             }
         )
         return updated
+
+    @classmethod
+    def _infer_title_and_year_from_files(cls, files: List[Dict[str, Any]]) -> Tuple[str, str]:
+        """
+        当用户仅粘贴裸 123 分享链接（无文字标题）时，从分享根目录名或正片视频文件名反推片名与年份。
+        """
+        generic_dir_re = re.compile(
+            r"^(?:Season\s*\d+|S\d{1,2}|第\s*\d+\s*季|电影|剧集|电视剧|动漫|综艺|短剧|纪录片|视频|合集|全集|正片|Extras?|Featurettes?)$",
+            re.IGNORECASE,
+        )
+        valid_files: List[Tuple[str, str]] = []
+        for item in files or []:
+            if not isinstance(item, dict):
+                continue
+            rel_path = str(item.get("rel_path") or item.get("name") or "").strip()
+            name = str(item.get("name") or Path(rel_path).name or "").strip()
+            if not name or Path(name).suffix.lower() not in cls.VIDEO_EXTS:
+                continue
+            parts = Path(rel_path or name).parts
+            if any(cls.RE_EXTRA_VIDEO.search(part) for part in parts):
+                continue
+            valid_files.append((rel_path or name, name))
+
+        if not valid_files:
+            return "", ""
+
+        first_rel, first_name = valid_files[0]
+        parts = Path(first_rel).parts
+        root_dir = parts[0] if len(parts) >= 2 and not generic_dir_re.match(parts[0].strip()) else ""
+
+        mp_title, mp_year = "", ""
+        if _MPMetaInfoPath is not None:
+            try:
+                meta = _MPMetaInfoPath(Path(first_rel))
+                mp_title = str(
+                    getattr(meta, "cn_name", None)
+                    or getattr(meta, "en_name", None)
+                    or getattr(meta, "name", None)
+                    or ""
+                ).strip()
+                yr = getattr(meta, "year", None)
+                if yr and re.match(r"^(?:19|20)\d{2}$", str(yr).strip()):
+                    mp_year = str(yr).strip()
+            except Exception:
+                pass
+
+        if mp_title:
+            return mp_title, mp_year
+
+        if root_dir:
+            t, y = cls._extract_title_and_year(root_dir, first_name)
+            if t and t != "未知影视":
+                return t, y
+
+        stem = Path(first_name).stem
+        t, y = cls._extract_title_and_year("", stem)
+        if t and t != "未知影视":
+            cleaned_t = re.sub(
+                r"[.\s]+(?:S\d{1,3}(?:E\d{1,4})?|E\d{1,4}|2160[pP]|4K|1080[pP]|720[pP]|WEB-?DL|Blu-?Ray|H\.?26[45]|HEVC|AVC).*$",
+                "",
+                t,
+                flags=re.IGNORECASE,
+            ).strip(" ._-")
+            return (cleaned_t or t), y
+        return "", ""
+
+    @classmethod
+    def split_manual_inputs(cls, raw_text: str) -> List[str]:
+        """
+        将手动粘贴区内容智能拆分为独立资源条目：
+        - 单条含标题/元数据的完整文案保留为 1 条；
+        - 多行裸分享链接、提取码或 123FSLinkV2 秒传码自动拆分为多条（提取码自动配对到上一条链接）。
+        """
+        text = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not text:
+            return []
+
+        blocks = [b.strip() for b in re.split(r"\n\s*\n+", text) if b.strip()]
+        entries: List[str] = []
+        for blk in blocks:
+            link_cnt = len(cls.RE_SHARE_URL.findall(blk)) + len(cls.RE_FS_LINK.findall(blk))
+            if link_cnt <= 1:
+                entries.append(blk)
+                continue
+
+            cur_lines: List[str] = []
+            for raw_ln in blk.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                has_link = bool(cls.RE_SHARE_URL.search(ln) or cls.RE_FS_LINK.search(ln))
+                if has_link:
+                    if cur_lines:
+                        entries.append("\n".join(cur_lines))
+                    cur_lines = [ln]
+                elif cls.RE_EXTRACT_PWD.search(ln) and cur_lines:
+                    cur_lines.append(ln)
+                elif not cur_lines:
+                    cur_lines.append(ln)
+                else:
+                    entries.append("\n".join(cur_lines))
+                    cur_lines = [ln]
+            if cur_lines:
+                entries.append("\n".join(cur_lines))
+
+        return entries
+
+    @classmethod
+    def parse_subscribe_rule(cls, raw_line: str) -> Optional[Dict[str, Any]]:
+        """
+        解析单条片名订阅规则，支持格式：
+        - `谷雨`
+        - `庆余年 S02` / `庆余年 第2季`
+        - `折月亮 S01E03-E08` / `折月亮 S01E05`
+        """
+        line = str(raw_line or "").strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            return None
+
+        season: Optional[int] = None
+        ep_start: Optional[int] = None
+        ep_end: Optional[int] = None
+        keyword = line
+
+        m_ser = cls.RE_SEASON_EP_RANGE.search(line)
+        if m_ser:
+            season = int(m_ser.group(1))
+            e1, e2 = int(m_ser.group(2)), int(m_ser.group(4))
+            ep_start, ep_end = min(e1, e2), max(e1, e2)
+            keyword = (line[: m_ser.start()] + " " + line[m_ser.end() :]).strip()
+        else:
+            m_se = cls.RE_SEASON_EPISODE.search(line)
+            if m_se and m_se.group(2):
+                season = int(m_se.group(1))
+                ep_start = ep_end = int(m_se.group(2))
+                keyword = (line[: m_se.start()] + " " + line[m_se.end() :]).strip()
+            else:
+                m_so = cls.RE_SEASON_ONLY.search(line)
+                if m_so:
+                    season = int(m_so.group(1) or m_so.group(2))
+                    keyword = (line[: m_so.start()] + " " + line[m_so.end() :]).strip()
+
+        keyword = re.sub(r"\s+", " ", keyword).strip(" -_：:")
+        norm_kw = re.sub(r"[^\w\u4e00-\u9fa5]", "", keyword).lower()
+        if not norm_kw:
+            return None
+
+        return {
+            "raw": line,
+            "keyword": keyword,
+            "norm_keyword": norm_kw,
+            "season": season,
+            "ep_start": ep_start,
+            "ep_end": ep_end,
+        }
+
+    @classmethod
+    def matches_subscribe_rule(cls, resource: Dict[str, Any], rule: Dict[str, Any]) -> bool:
+        """校验解析后的资源是否精确命中订阅片名与可选季集区间（防止简介顺带提及无关片名误转存）"""
+        if not resource or not rule:
+            return False
+
+        norm_kw = str(rule.get("norm_keyword") or "")
+        norm_title = re.sub(r"[^\w\u4e00-\u9fa5]", "", str(resource.get("title") or "")).lower()
+        if not norm_kw or not norm_title or norm_kw not in norm_title:
+            return False
+
+        rule_season = rule.get("season")
+        if rule_season is not None:
+            if resource.get("media_type") != "tv":
+                return False
+            res_season = resource.get("season")
+            ep_tag = str(resource.get("ep_tag") or "")
+            m_sr = re.search(r"\bS(\d{1,2})\s*-\s*S(\d{1,2})\b", ep_tag, re.IGNORECASE)
+            if m_sr:
+                s1, s2 = int(m_sr.group(1)), int(m_sr.group(2))
+                if not (s1 <= int(rule_season) <= s2):
+                    return False
+            elif res_season is not None and int(res_season) != int(rule_season):
+                return False
+
+        r_ep_start = rule.get("ep_start")
+        if r_ep_start is not None:
+            r_s = int(r_ep_start)
+            r_e = int(rule.get("ep_end") or r_s)
+            res_e1 = resource.get("ep_start") if resource.get("ep_start") is not None else resource.get("episode")
+            res_e2 = resource.get("ep_end") if resource.get("ep_end") is not None else resource.get("episode")
+            if res_e1 is not None and res_e2 is not None:
+                if int(res_e2) < r_s or int(res_e1) > r_e:
+                    return False
+
+        return True

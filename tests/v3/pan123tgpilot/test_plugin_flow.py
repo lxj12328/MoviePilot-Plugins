@@ -53,10 +53,14 @@ class TestPan123TgPilotPlugin(unittest.TestCase):
         self.assertEqual(commands[0]["cmd"], "/pan123_tg_run")
 
         apis = self.plugin.get_api()
-        self.assertEqual(len(apis), 7)
+        self.assertEqual(len(apis), 11)
         api_paths = [a["path"] for a in apis]
         self.assertIn("/pan1me_checkin", api_paths)
         self.assertIn("/clear_records", api_paths)
+        self.assertIn("/manual_parse", api_paths)
+        self.assertIn("/manual_transfer", api_paths)
+        self.assertIn("/clear_manual_result", api_paths)
+        self.assertIn("/search_subscribes", api_paths)
 
     @patch("threading.Thread")
     def test_run_now_on_save(self, mock_thread):
@@ -677,6 +681,168 @@ S05E217 4K WEB-DL H.265
             self.plugin.update_config.assert_called_once()
             self.assertEqual(mock_thread2.call_args.kwargs["kwargs"], {"backfill_pages": 6})
             mock_inst2.start.assert_called_once()
+
+    def test_manual_parse_and_transfer_api_and_form_auto_reset(self):
+        """验证手动粘贴分享链接与秒传码的 /manual_parse、/manual_transfer、详情页回执卡片及表单自动复位"""
+        kv_store: dict = {}
+        self.plugin.get_data = lambda k: kv_store.get(k)
+        self.plugin.save_data = lambda k, v: kv_store.__setitem__(k, v)
+
+        self.plugin.init_plugin(
+            {
+                "enabled": True,
+                "pan123_token": "tok",
+                "movie_target_dir_id": "1001",
+                "tv_target_dir_id": "1002",
+            }
+        )
+        self.plugin._client = MagicMock()
+        self.plugin._client.inspect_share_tree.return_value = (
+            True,
+            {
+                "host": "https://www.123pan.com",
+                "share_key": "bare-key1",
+                "share_pwd": "abcd",
+                "root_items": [{"FileId": 1, "FileName": "测试剧 (2026)", "Type": 1}],
+                "files": [
+                    {
+                        "rel_path": "测试剧 (2026)/S01E01.2160p.H265.mp4",
+                        "name": "S01E01.2160p.H265.mp4",
+                        "size": 3 * (1024 ** 3),
+                        "etag": "e1",
+                    },
+                    {
+                        "rel_path": "测试剧 (2026)/S01E02.2160p.H265.mp4",
+                        "name": "S01E02.2160p.H265.mp4",
+                        "size": 3 * (1024 ** 3),
+                        "etag": "e2",
+                    },
+                ],
+            },
+            "",
+        )
+        self.plugin._client.save_share_link.return_value = (True, "5001", "ok")
+        self.plugin._client.save_fslink.return_value = (True, "5002", "ok")
+        self.plugin._db = MagicMock()
+        self.plugin._db.get_record_by_link.return_value = None
+        self.plugin._db.has_link_processed.return_value = False
+        self.plugin._db.get_record_by_media_key.return_value = None
+        self.plugin._db.count_records.return_value = 0
+        self.plugin._db.list_records.return_value = []
+        self.plugin._db.list_channels.return_value = []
+
+        raw_batch = (
+            "https://www.123pan.com/s/bare-key1?pwd=abcd\n"
+            "123FSLinkV2$82467be2147f26532298438bf7015238#32855978205#流浪地球3 (2027).mkv"
+        )
+
+        # 1. /manual_parse 预览识别
+        p_res = self.plugin._api_manual_parse(text=raw_batch)
+        self.assertTrue(p_res["success"])
+        self.assertEqual(set(p_res.keys()), {"success", "message", "data"})
+        self.assertEqual(len(p_res["data"]["items"]), 2)
+        self.assertEqual(p_res["data"]["items"][0]["title"], "测试剧")
+        self.assertEqual(p_res["data"]["items"][0]["ep_tag"], "S01E01-E02")
+        self.assertEqual(p_res["data"]["items"][0]["target_dir_id"], 1002)
+        self.assertEqual(p_res["data"]["items"][1]["title"], "流浪地球3")
+        self.assertEqual(p_res["data"]["items"][1]["target_dir_id"], 1001)
+
+        # 2. /manual_transfer 正式转存 + 复用预取树 + 详情页回执展示
+        t_res = self.plugin._api_manual_transfer(text=raw_batch)
+        self.assertTrue(t_res["success"])
+        self.assertEqual(set(t_res.keys()), {"success", "message", "data"})
+        self.assertEqual(t_res["data"]["transferred"], 2)
+        self.assertIn("prefetched_tree", self.plugin._client.save_share_link.call_args.kwargs)
+        self.plugin._client.save_fslink.assert_called_once()
+
+        page = self.plugin.get_page()
+        self.assertEqual(len(page), 2)
+        self.assertIn("手动识别转存完成", str(page[0]))
+        self.plugin._api_clear_manual_result()
+        self.assertEqual(kv_store.get("manual_transfer_last_result"), {})
+
+        # 3. 配置表单一次性字段保存触发并自动复位
+        self.plugin.update_config = MagicMock()
+        with patch("pan123tgpilot.threading.Thread") as mock_thread:
+            mock_inst = MagicMock()
+            mock_thread.return_value = mock_inst
+            cfg = {
+                "enabled": True,
+                "pan123_token": "tok",
+                "manual_transfer_input": "https://www.123pan.com/s/bare-key1?pwd=abcd",
+                "manual_transfer_media_type": "movie",
+                "manual_transfer_dir_id": "9999",
+                "manual_transfer_force": True,
+            }
+            self.plugin.init_plugin(cfg)
+            self.assertEqual(cfg["manual_transfer_input"], "")
+            self.assertEqual(cfg["manual_transfer_media_type"], "auto")
+            self.assertEqual(cfg["manual_transfer_dir_id"], "")
+            self.assertFalse(cfg["manual_transfer_force"])
+            self.plugin.update_config.assert_called_once()
+            mock_inst.start.assert_called_once()
+
+    def test_subscribe_search_missing_episode_backfill_and_api(self):
+        """验证订阅片名去已监控频道历史检索并精准补全缺失集数（如已有 E01/E02/E04、补齐 E03）"""
+        kv_store: dict = {}
+        self.plugin.get_data = lambda k: kv_store.get(k)
+        self.plugin.save_data = lambda k, v: kv_store.__setitem__(k, v)
+
+        self.plugin.init_plugin(
+            {
+                "enabled": True,
+                "pan123_token": "tok",
+                "tg_channels": "@regeng123",
+                "tv_target_dir_id": "2002",
+                "movie_target_dir_id": "2001",
+                "subscribe_keywords": "谷雨",
+                "subscribe_search_max_pages": 3,
+            }
+        )
+        saved_keys = {"tv_谷雨_S01E01", "tv_谷雨_S01E02", "tv_谷雨_S01E04"}
+        saved_urls = {"https://www.123pan.com/s/gy01-1111"}
+
+        self.plugin._db = MagicMock()
+        self.plugin._db.get_record_by_link.return_value = None
+        self.plugin._db.has_link_processed.side_effect = lambda share_url="", fslink="": share_url in saved_urls
+        self.plugin._db.get_record_by_media_key.side_effect = (
+            lambda media_key="", **kw: {"id": 1, "media_key": media_key, "quality_score": 130}
+            if media_key in saved_keys
+            else None
+        )
+        self.plugin._db.count_records.return_value = 3
+        self.plugin._db.list_records.return_value = []
+        self.plugin._db.list_channels.return_value = ["@regeng123"]
+
+        self.plugin._client = MagicMock()
+        self.plugin._client.inspect_share_tree.return_value = (False, None, "skip")
+        self.plugin._client.save_share_link.return_value = (True, "8003", "ok")
+
+        self.plugin._watcher = MagicMock()
+        self.plugin._watcher.search_channel_messages.return_value = [
+            ("101", "📺 剧集：谷雨 (2026) S01E01\n🔗 https://www.123pan.com/s/gy01-1111"),
+            ("103", "📺 剧集：谷雨 (2026) S01E03\n🔗 https://www.123pan.com/s/gy03-3333"),
+            ("109", "🎬 路人电影 (2026)\n🎭 类型：电影\n📖 简介：提及谷雨\n🔗 https://www.123pan.com/s/other-9999"),
+        ]
+
+        res = self.plugin.execute_search_subscribes()
+        self.assertTrue(res["success"])
+        self.assertEqual(res["stats"]["transferred"], 1)
+        self.assertEqual(res["stats"]["skipped"], 1)
+        # 仅补全缺失的 E03，绝不误转存路人电影或重复转存 E01
+        self.plugin._client.save_share_link.assert_called_once()
+        self.assertEqual(self.plugin._client.save_share_link.call_args.kwargs["share_key"], "gy03-3333")
+
+        # 验证 /search_subscribes API 与详情页按钮
+        page = self.plugin.get_page()
+        self.assertIn("🔍 检索订阅并补缺", str(page))
+        with patch("pan123tgpilot.threading.Thread") as mock_thread:
+            mock_inst = MagicMock()
+            mock_thread.return_value = mock_inst
+            api_res = self.plugin._api_search_subscribes()
+            self.assertTrue(api_res["success"])
+            self.assertEqual(set(api_res.keys()), {"success", "message", "data"})
+            mock_inst.start.assert_called_once()
 
 
 if __name__ == "__main__":

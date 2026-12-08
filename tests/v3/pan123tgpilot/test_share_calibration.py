@@ -456,6 +456,26 @@ S01 4K WEB-DL
             self.assertEqual(specs_fb["resolution"], "1080p")
             self.assertEqual(specs_fb["codec"], "H.265")
 
+    def test_calibrate_bare_share_link_infers_title_and_year_from_tree(self):
+        """验证仅粘贴裸分享链接（无文字标题）时，从分享文件树反推真实片名、年份与 S01E01-E20"""
+        bare_parsed = self.parser.parse("https://www.123pan.com/s/kyeA-kBV7v?pwd=t00N")
+        self.assertIsNotNone(bare_parsed)
+        self.assertEqual(bare_parsed["title"], "未知影视")
+
+        files = [
+            {
+                "rel_path": f"北京女子图鉴 (2018)/Season 1/北京女子图鉴.S01E{ep:02d}.2160p.H265.mp4",
+                "name": f"北京女子图鉴.S01E{ep:02d}.2160p.H265.mp4",
+                "size": 2 * (1024 ** 3),
+            }
+            for ep in range(1, 21)
+        ]
+        calibrated = self.parser.calibrate_resource_from_files(bare_parsed, files)
+        self.assertEqual(calibrated["title"], "北京女子图鉴")
+        self.assertEqual(calibrated["year"], "2018")
+        self.assertEqual(calibrated["ep_tag"], "S01E01-E20")
+        self.assertEqual(calibrated["media_key"], "tv_北京女子图鉴_S01E01-E20")
+
 
 if __name__ == "__main__":
     unittest.main()

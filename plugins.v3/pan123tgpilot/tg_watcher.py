@@ -112,10 +112,16 @@ class TgChannelWatcher:
         self,
         channel_username: str,
         before_id: Optional[int] = None,
+        query: str = "",
     ) -> List[Tuple[str, str]]:
-        """抓取单页 https://t.me/s/{username}[?before=...] 公开预览并解析"""
+        """抓取单页 https://t.me/s/{username}[?q=...&before=...] 公开预览并解析"""
         base_url = f"https://t.me/s/{channel_username}"
-        url = f"{base_url}?before={int(before_id)}" if before_id is not None else base_url
+        params: dict[str, Any] = {}
+        if query:
+            params["q"] = str(query).strip()
+        if before_id is not None:
+            params["before"] = int(before_id)
+        url = f"{base_url}?{urllib.parse.urlencode(params)}" if params else base_url
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -244,6 +250,74 @@ class TgChannelWatcher:
 
         filtered_items.sort(key=lambda item: item[0])
         return [(mid, txt) for _, mid, txt in filtered_items]
+
+    def search_channel_messages(
+        self,
+        channel: str,
+        keyword: str,
+        max_pages: int = 3,
+        stop_event: Any = None,
+        page_delay: float = 0.6,
+    ) -> List[Tuple[str, str]]:
+        """
+        在指定 TG 公开频道内按关键词检索历史发布消息（基于 https://t.me/s/{channel}?q=关键词&before=min_id）。
+        用于片名订阅与缺失集数历史补全，返回按消息 ID 升序排列的去重消息列表。
+        """
+        chan_name = str(channel or "").strip().lstrip("@").strip()
+        kw = str(keyword or "").strip()
+        if not chan_name or not kw:
+            return []
+
+        cap_pages = max(1, min(10, int(max_pages or 3)))
+        collected: dict[str, tuple[int, str]] = {}
+        order_counter = 0
+        before_id: Optional[int] = None
+        pages_fetched = 0
+
+        for page_idx in range(cap_pages):
+            if stop_event is not None and hasattr(stop_event, "is_set") and stop_event.is_set():
+                break
+
+            if page_idx > 0 and page_delay > 0:
+                if stop_event is not None and hasattr(stop_event, "wait"):
+                    if stop_event.wait(page_delay):
+                        break
+                else:
+                    time.sleep(page_delay)
+
+            page_msgs = self._fetch_web_preview_page(chan_name, before_id=before_id, query=kw)
+            if not page_msgs:
+                break
+            pages_fetched += 1
+
+            page_ids: List[int] = []
+            for raw_id, raw_text in page_msgs:
+                mid = str(raw_id or "").strip()
+                if mid and mid not in collected:
+                    collected[mid] = (order_counter, raw_text)
+                    order_counter += 1
+                if mid.isdigit():
+                    page_ids.append(int(mid))
+
+            if not page_ids:
+                break
+
+            page_min_id = min(page_ids)
+            if before_id is not None and page_min_id >= before_id:
+                break
+            before_id = page_min_id
+
+        sorted_items: List[tuple[tuple[int, int], str, str]] = []
+        for mid, (ord_idx, raw_text) in collected.items():
+            key = (0, int(mid)) if mid.isdigit() else (1, ord_idx)
+            sorted_items.append((key, mid, raw_text))
+        sorted_items.sort(key=lambda item: item[0])
+        result = [(mid, txt) for _, mid, txt in sorted_items]
+
+        logger.info(
+            f"Pan123TgPilot 频道 @{chan_name} 关键词「{kw}」历史检索完成: 共翻 {pages_fetched} 页，命中 {len(result)} 条消息"
+        )
+        return result
 
     def _log_network_failure(self, channel_username: str, e: Exception) -> None:
         """对常见的网络异常提供排查指引"""

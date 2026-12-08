@@ -399,6 +399,47 @@ S01 2160p H.265
         self.assertEqual(p_fb["title"], "弱气MAX的大小姐")
         self.assertEqual(p_fb["year"], "2026")
 
+    def test_split_manual_inputs_and_subscribe_rules(self):
+        """验证手动粘贴内容智能拆分（完整文案/多行裸链接+提取码/秒传码）及片名订阅规则解析与精确匹配"""
+        full_post = """🎬 八仙！ (2026)
+🎭 类型：电影
+🔗 https://www.123pan.com/s/bx01-1111"""
+        self.assertEqual(self.parser.split_manual_inputs(full_post), [full_post])
+
+        batch_text = """https://www.123pan.com/s/a111-1111
+提取码：abcd
+123FSLinkV2$82467be2147f26532298438bf7015238#32855978205#流浪地球3 (2027).mkv
+https://www.123865.com/s/b222-2222?pwd=efgh"""
+        parts = self.parser.split_manual_inputs(batch_text)
+        self.assertEqual(len(parts), 3)
+        self.assertIn("提取码：abcd", parts[0])
+        self.assertTrue(parts[1].startswith("123FSLinkV2$"))
+        self.assertIn("b222-2222", parts[2])
+
+        # 订阅规则解析
+        r1 = self.parser.parse_subscribe_rule("谷雨")
+        self.assertEqual(r1["keyword"], "谷雨")
+        self.assertIsNone(r1["season"])
+        r2 = self.parser.parse_subscribe_rule("庆余年 S02")
+        self.assertEqual(r2["keyword"], "庆余年")
+        self.assertEqual(r2["season"], 2)
+        r3 = self.parser.parse_subscribe_rule("折月亮 S01E03-E08")
+        self.assertEqual(r3["keyword"], "折月亮")
+        self.assertEqual((r3["season"], r3["ep_start"], r3["ep_end"]), (1, 3, 8))
+
+        # 精准匹配验证：拒绝简介顺带提及，只匹配真实片名 + 季集区间
+        p_guyu_e03 = self.parser.parse("📺 剧集：谷雨 (2026) S01E03\n🔗 https://www.123pan.com/s/gy03-1111")
+        p_other = self.parser.parse(
+            "🎬 路人电影 (2026)\n🎭 类型：电影\n📖 简介：主角在谷雨时节出发\n🔗 https://www.123pan.com/s/ot01-1111"
+        )
+        self.assertTrue(self.parser.matches_subscribe_rule(p_guyu_e03, r1))
+        self.assertFalse(self.parser.matches_subscribe_rule(p_other, r1))
+
+        p_zyl_e05 = self.parser.parse("📺 折月亮 (2026) S01E05\n🔗 https://www.123pan.com/s/zyl5-1111")
+        p_zyl_e10 = self.parser.parse("📺 折月亮 (2026) S01E10\n🔗 https://www.123pan.com/s/zyl10-1111")
+        self.assertTrue(self.parser.matches_subscribe_rule(p_zyl_e05, r3))
+        self.assertFalse(self.parser.matches_subscribe_rule(p_zyl_e10, r3))
+
 
 if __name__ == "__main__":
     unittest.main()

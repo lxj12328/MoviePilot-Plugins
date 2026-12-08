@@ -73,7 +73,7 @@ class Pan123TgPilot(_PluginBase):
     # 插件元信息
     plugin_name = "123云盘TG转存助手"
     plugin_desc = "MoviePilot V3 的 123 云盘 Telegram 频道智能转存与画质洗版助手。"
-    plugin_version = "1.5.1"
+    plugin_version = "1.6.0"
     plugin_author = "lxj12328"
 
     # 详情页最多加载的最近记录条数 (客户端分页/排序)
@@ -131,6 +131,13 @@ class Pan123TgPilot(_PluginBase):
         self._pan1me_keywords: str = ""
         self._pan1me_last_checkin_date: str = ""
         self._pan1me_last_checkin_msg: str = "未执行"
+
+        # 影视名称订阅与历史补缺配置
+        self._subscribe_keywords_raw: str = ""
+        self._subscribe_rules: list[dict[str, Any]] = []
+        self._sync_mp_subscribes: bool = False
+        self._subscribe_search_max_pages: int = 3
+        self._subscribe_search_interval_hours: int = 0
 
         self._lock = threading.Lock()
         self._is_checking: bool = False
@@ -213,6 +220,24 @@ class Pan123TgPilot(_PluginBase):
             self._tg_max_pages_per_run = max(1, min(20, mp))
         except (ValueError, TypeError):
             self._tg_max_pages_per_run = 5
+
+        self._subscribe_keywords_raw = str(config.get("subscribe_keywords") or "").strip()
+        self._subscribe_rules = []
+        for raw_sub_line in self._subscribe_keywords_raw.splitlines():
+            parsed_rule = TgMessageParser.parse_subscribe_rule(raw_sub_line)
+            if parsed_rule:
+                self._subscribe_rules.append(parsed_rule)
+        self._sync_mp_subscribes = bool(config.get("sync_mp_subscribes", False))
+        try:
+            smp = int(config.get("subscribe_search_max_pages") if config.get("subscribe_search_max_pages") is not None else 3)
+            self._subscribe_search_max_pages = max(1, min(10, smp))
+        except (ValueError, TypeError):
+            self._subscribe_search_max_pages = 3
+        try:
+            sih = int(config.get("subscribe_search_interval_hours") if config.get("subscribe_search_interval_hours") is not None else 0)
+            self._subscribe_search_interval_hours = max(0, min(168, sih))
+        except (ValueError, TypeError):
+            self._subscribe_search_interval_hours = 0
 
         try:
             self._check_interval = max(1, int(config.get("check_interval") or 10))
@@ -378,6 +403,48 @@ class Pan123TgPilot(_PluginBase):
                 logger.info("Pan123TgPilot 检测到勾选「保存后立即运行一次」，已自动复位开关并在后台启动全量巡检...")
                 threading.Thread(target=self._service_check_channels, daemon=True).start()
 
+        # 手动识别与转存一次性表单触发逻辑：执行后自动清空输入框与覆盖选项
+        manual_raw = str(config.get("manual_transfer_input") or "").strip()
+        if manual_raw:
+            manual_mtype = str(config.get("manual_transfer_media_type") or "auto").strip().lower()
+            manual_dir = str(config.get("manual_transfer_dir_id") or "").strip()
+            manual_force = bool(config.get("manual_transfer_force", False))
+            config["manual_transfer_input"] = ""
+            config["manual_transfer_media_type"] = "auto"
+            config["manual_transfer_dir_id"] = ""
+            config["manual_transfer_force"] = False
+            if hasattr(self, "update_config"):
+                try:
+                    self.update_config(dict(config))
+                except Exception as e:
+                    logger.warning(f"Pan123TgPilot 自动复位手动转存表单异常: {e}")
+            if self._client:
+                logger.info("Pan123TgPilot 收到配置页手动识别与转存任务，已在后台启动执行...")
+                threading.Thread(
+                    target=self._manual_transfer_items,
+                    kwargs={
+                        "raw_text": manual_raw,
+                        "media_type_override": manual_mtype,
+                        "target_dir_id": manual_dir,
+                        "force": manual_force,
+                    },
+                    daemon=True,
+                ).start()
+            else:
+                logger.warning("Pan123TgPilot 未配置 123 云盘 Web Token，无法执行手动转存")
+
+        # 保存后立即执行一次订阅历史检索补缺：自动复位开关
+        if config.get("search_subscribes_on_save"):
+            config["search_subscribes_on_save"] = False
+            if hasattr(self, "update_config"):
+                try:
+                    self.update_config(dict(config))
+                except Exception as e:
+                    logger.warning(f"Pan123TgPilot 自动复位 search_subscribes_on_save 开关异常: {e}")
+            if self._enabled:
+                logger.info("Pan123TgPilot 检测到勾选「保存后立即检索订阅并补缺」，已自动复位开关并在后台启动检索...")
+                threading.Thread(target=self._service_search_subscribes, daemon=True).start()
+
     @staticmethod
     def get_command() -> list[dict]:
         """注册插件远程命令"""
@@ -435,6 +502,23 @@ class Pan123TgPilot(_PluginBase):
                     "name": "123云盘TG转存记录过期清理",
                     "trigger": CronTrigger.from_crontab("0 3 * * *"),
                     "func": self._service_purge_records,
+                    "kwargs": {},
+                }
+            )
+        if self._subscribe_search_interval_hours > 0:
+            sub_hours = max(1, min(168, int(self._subscribe_search_interval_hours)))
+            if IntervalTrigger:
+                sub_trigger = IntervalTrigger(hours=sub_hours)
+            elif CronTrigger and sub_hours <= 23:
+                sub_trigger = CronTrigger.from_crontab(f"0 */{sub_hours} * * *")
+            else:
+                sub_trigger = "interval"
+            services.append(
+                {
+                    "id": "pan123_tg_subscribe_search_job",
+                    "name": "123云盘TG片名订阅检索与缺失集数补全",
+                    "trigger": sub_trigger,
+                    "func": self._service_search_subscribes,
                     "kwargs": {},
                 }
             )
@@ -1294,6 +1378,522 @@ class Pan123TgPilot(_PluginBase):
 
         return "upgraded" if is_upgrade else "transferred"
 
+    # ------------------------------------------------------------------ 手动识别转存 & 订阅历史检索补缺
+    def _manual_parse_items(
+        self,
+        raw_text: str,
+        media_type_override: str = "auto",
+        target_dir_id: Any = None,
+        inspect_tree: bool = True,
+    ) -> list[dict[str, Any]]:
+        """解析手动粘贴的一条或多条 123 分享链接 / 秒传码 / 完整文案，可选预扫分享目录树反推片名与季集"""
+        blocks = TgMessageParser.split_manual_inputs(raw_text)
+        mtype_ov = str(media_type_override or "auto").strip().lower()
+        custom_dir: Optional[int] = None
+        if target_dir_id is not None and str(target_dir_id).strip().isdigit():
+            custom_dir = int(str(target_dir_id).strip())
+
+        parsed_items: list[dict[str, Any]] = []
+        for idx, blk in enumerate(blocks, start=1):
+            resource = TgMessageParser.parse_message(text=blk, msg_id=f"manual_{idx}", channel="手动转存")
+            if not resource:
+                parsed_items.append(
+                    {
+                        "ok": False,
+                        "index": idx,
+                        "raw": blk[:120],
+                        "message": "未识别到有效的 123 分享链接或秒传码",
+                    }
+                )
+                continue
+
+            prefetched_tree: Optional[dict] = None
+            if (
+                inspect_tree
+                and resource.get("share_key")
+                and self._client
+                and hasattr(self._client, "inspect_share_tree")
+            ):
+                try:
+                    raw_inspect = self._client.inspect_share_tree(
+                        share_key=resource["share_key"],
+                        share_pwd=resource.get("share_pwd", ""),
+                    )
+                except Exception as ex_ins:
+                    logger.debug(f"Pan123TgPilot 手动识别预读取分享目录树异常: {ex_ins}")
+                    raw_inspect = None
+                if isinstance(raw_inspect, tuple) and len(raw_inspect) == 3:
+                    ok_ins, tree_data, _ = raw_inspect
+                    if ok_ins and isinstance(tree_data, dict):
+                        prefetched_tree = tree_data
+                        tree_files = tree_data.get("files")
+                        if isinstance(tree_files, list) and tree_files:
+                            resource = TgMessageParser.calibrate_resource_from_files(resource, tree_files)
+
+            if mtype_ov in ("movie", "tv") and resource.get("media_type") != mtype_ov:
+                title = str(resource.get("title") or "未知影视")
+                year = str(resource.get("year") or "")
+                tmdb_id = resource.get("tmdb_id")
+                resource["media_type"] = mtype_ov
+                if mtype_ov == "movie":
+                    resource["season"] = None
+                    resource["episode"] = None
+                    resource["ep_start"] = None
+                    resource["ep_end"] = None
+                    resource["is_ep_range"] = False
+                    resource["ep_tag"] = ""
+                    resource["display_title"] = title
+                    resource["media_title"] = title
+                else:
+                    s_num = int(resource.get("season") or 1)
+                    ep_tag = str(resource.get("ep_tag") or f"S{s_num:02d}")
+                    resource["season"] = s_num
+                    resource["ep_tag"] = ep_tag
+                    disp = f"{title} {ep_tag}" if ep_tag.upper() not in title.upper() else title
+                    resource["display_title"] = disp
+                    resource["media_title"] = disp
+                resource["media_key"] = TgMessageParser._build_media_key(
+                    title, year, tmdb_id, mtype_ov, str(resource.get("ep_tag") or "")
+                )
+
+            is_tv = resource.get("media_type") == "tv"
+            resolved_dir = (
+                custom_dir
+                if custom_dir is not None
+                else (self._tv_target_dir_id if is_tv else self._movie_target_dir_id)
+            )
+            parsed_items.append(
+                {
+                    "ok": True,
+                    "index": idx,
+                    "title": resource.get("title", "未知影视"),
+                    "display_title": resource.get("display_title") or resource.get("title", "未知影视"),
+                    "year": resource.get("year", ""),
+                    "media_type": resource.get("media_type", "movie"),
+                    "ep_tag": resource.get("ep_tag", ""),
+                    "resolution": resource.get("resolution", ""),
+                    "codec": resource.get("codec", ""),
+                    "dovi_hdr": resource.get("dovi_hdr", ""),
+                    "file_size": int(resource.get("file_size") or 0),
+                    "quality_score": int(resource.get("quality_score") or 0),
+                    "link_type": "share" if resource.get("share_key") else "fslink",
+                    "target_dir_id": resolved_dir,
+                    "video_count": int(resource.get("video_count") or (1 if resource.get("fslink") else 0)),
+                    "resource": resource,
+                    "_prefetched_tree": prefetched_tree,
+                }
+            )
+        return parsed_items
+
+    def _manual_transfer_items(
+        self,
+        raw_text: str,
+        media_type_override: str = "auto",
+        target_dir_id: Any = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """执行手动识别与转存，并保存最近执行回执供详情页展示"""
+        if not self._client:
+            return {
+                "success": False,
+                "message": "123 云盘 Web Token 未配置",
+                "transferred": 0,
+                "upgraded": 0,
+                "skipped": 0,
+                "failed": 0,
+                "items": [],
+            }
+
+        parsed_items = self._manual_parse_items(
+            raw_text=raw_text,
+            media_type_override=media_type_override,
+            target_dir_id=target_dir_id,
+            inspect_tree=self._share_file_inspect,
+        )
+        counts = {"transferred": 0, "upgraded": 0, "skipped": 0, "failed": 0}
+        receipt_items: list[dict[str, Any]] = []
+
+        for item in parsed_items:
+            if not item.get("ok"):
+                counts["failed"] += 1
+                receipt_items.append(
+                    {
+                        "title": item.get("raw", "无效内容"),
+                        "status": "failed",
+                        "message": item.get("message", "解析失败"),
+                    }
+                )
+                continue
+
+            resource = item["resource"]
+            resolved_dir = int(item["target_dir_id"] or 0)
+            title = str(resource.get("title") or "未知影视")
+            display_title = str(resource.get("display_title") or title).strip()
+            media_type_cn = "剧集" if resource.get("media_type") == "tv" else "电影"
+            media_key = str(resource.get("media_key") or "")
+            share_url = resource.get("share_url") or ""
+            fslink = resource.get("fslink") or ""
+
+            existing_record = None
+            is_upgrade = False
+            is_episode_expansion = False
+            decision_reason = "手动转存"
+
+            if not force and self._db:
+                with self._db_lock:
+                    cand_link = (
+                        self._db.get_record_by_link(share_url=share_url, fslink=fslink)
+                        if hasattr(self._db, "get_record_by_link")
+                        else None
+                    )
+                    if isinstance(cand_link, dict):
+                        exp_ok, _, exp_note = self._evaluate_ep_expansion(cand_link, resource)
+                        if exp_ok:
+                            is_episode_expansion = True
+                            existing_record = cand_link
+                            decision_reason = f"手动追更补全 ({exp_note})"
+                        else:
+                            counts["skipped"] += 1
+                            receipt_items.append(
+                                {
+                                    "title": display_title,
+                                    "media_type": resource.get("media_type"),
+                                    "ep_tag": resource.get("ep_tag", ""),
+                                    "status": "skipped",
+                                    "message": "链接/秒传码已在库中",
+                                }
+                            )
+                            continue
+                    elif self._db.has_link_processed(share_url=share_url, fslink=fslink):
+                        counts["skipped"] += 1
+                        receipt_items.append(
+                            {
+                                "title": display_title,
+                                "media_type": resource.get("media_type"),
+                                "ep_tag": resource.get("ep_tag", ""),
+                                "status": "skipped",
+                                "message": "链接/秒传码已在库中",
+                            }
+                        )
+                        continue
+
+                    if existing_record is None:
+                        cand_media = self._db.get_record_by_media_key(
+                            media_key=media_key,
+                            title=title,
+                            year=resource.get("year", ""),
+                            tmdb_id=resource.get("tmdb_id"),
+                            media_type=resource.get("media_type", "movie"),
+                            ep_tag=resource.get("ep_tag", ""),
+                        )
+                        if isinstance(cand_media, dict):
+                            existing_record = cand_media
+
+                if existing_record:
+                    should_go, is_upgrade, is_episode_expansion, dec_reason = self._decide_against_existing(
+                        existing_record,
+                        resource,
+                        already_expansion=is_episode_expansion,
+                        expansion_note=decision_reason if is_episode_expansion else "",
+                    )
+                    if not should_go:
+                        counts["skipped"] += 1
+                        receipt_items.append(
+                            {
+                                "title": display_title,
+                                "media_type": resource.get("media_type"),
+                                "ep_tag": resource.get("ep_tag", ""),
+                                "status": "skipped",
+                                "message": dec_reason,
+                            }
+                        )
+                        continue
+                    decision_reason = dec_reason
+
+            year_str = str(resource.get("year") or "").strip()
+            folder_display_name = f"{title} ({year_str})" if year_str else title
+            save_ok = False
+            saved_file_id: Optional[int] = None
+            err_msg = ""
+            try:
+                if resource.get("share_key"):
+                    save_kwargs: dict[str, Any] = {
+                        "share_key": resource["share_key"],
+                        "share_pwd": resource.get("share_pwd", ""),
+                        "target_parent_id": resolved_dir,
+                        "folder_name": folder_display_name,
+                    }
+                    if item.get("_prefetched_tree") is not None:
+                        save_kwargs["prefetched_tree"] = item["_prefetched_tree"]
+                    ok_s, fid_s, msg_s = self._client.save_share_link(**save_kwargs)
+                else:
+                    ok_s, fid_s, msg_s = self._client.save_fslink(
+                        fslink=fslink,
+                        parent_file_id=resolved_dir,
+                        folder_name=folder_display_name,
+                    )
+                save_ok = bool(ok_s)
+                if save_ok:
+                    try:
+                        saved_file_id = int(fid_s) if fid_s else None
+                    except (ValueError, TypeError):
+                        saved_file_id = None
+                else:
+                    err_msg = str(msg_s or "转存失败")
+            except Exception as ex_mt:
+                err_msg = str(ex_mt)
+
+            if not save_ok:
+                counts["failed"] += 1
+                logger.warning(f"Pan123TgPilot 手动转存【{display_title}】失败: {err_msg}")
+                receipt_items.append(
+                    {
+                        "title": display_title,
+                        "media_type": resource.get("media_type"),
+                        "ep_tag": resource.get("ep_tag", ""),
+                        "status": "failed",
+                        "message": err_msg,
+                    }
+                )
+                continue
+
+            rec_status = "upgraded" if is_upgrade else "saved"
+            counts["upgraded" if is_upgrade else "transferred"] += 1
+            record_data = {
+                "media_key": media_key,
+                "channel": "手动转存",
+                "channel_name": "手动转存",
+                "msg_id": resource.get("msg_id") or "manual",
+                "media_title": display_title,
+                "title": display_title,
+                "year": year_str,
+                "media_type": resource.get("media_type", "movie"),
+                "season": resource.get("season"),
+                "episode": resource.get("episode"),
+                "resolution": resource.get("resolution", ""),
+                "dovi_hdr": resource.get("dovi_hdr", ""),
+                "codec": resource.get("codec", ""),
+                "file_size": resource.get("file_size", 0),
+                "quality_score": resource.get("quality_score", 0),
+                "share_url": share_url,
+                "fslink": fslink,
+                "target_dir_id": resolved_dir,
+                "pan_dir_id": resolved_dir,
+                "cloud_file_id": str(saved_file_id) if saved_file_id else None,
+                "pan_file_id": saved_file_id,
+                "status": rec_status,
+                "error_msg": decision_reason,
+                "remark": decision_reason,
+            }
+            if is_episode_expansion and existing_record and existing_record.get("id"):
+                record_data["replace_record_id"] = existing_record["id"]
+            if self._db:
+                with self._db_lock:
+                    self._db.save_or_update_record(**record_data)
+
+            self.notify(
+                "123云盘手动转存成功",
+                f"类型: {media_type_cn}\n名称: {display_title}\n目标目录ID: {resolved_dir}",
+            )
+            logger.info(f"Pan123TgPilot 手动转存完成: 【{display_title}】 -> 目录ID {resolved_dir}")
+            receipt_items.append(
+                {
+                    "title": display_title,
+                    "media_type": resource.get("media_type"),
+                    "ep_tag": resource.get("ep_tag", ""),
+                    "status": "upgraded" if is_upgrade else "transferred",
+                    "message": "转存成功",
+                }
+            )
+
+        summary_text = (
+            f"手动识别转存完成：共 {len(parsed_items)} 条，"
+            f"转存 {counts['transferred']}，洗版 {counts['upgraded']}，"
+            f"跳过 {counts['skipped']}，失败 {counts['failed']}"
+        )
+        if hasattr(self, "save_data"):
+            try:
+                self.save_data(
+                    "manual_transfer_last_result",
+                    {
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "summary": summary_text,
+                        "items": receipt_items[:20],
+                    },
+                )
+            except Exception:
+                pass
+
+        return {
+            "success": counts["failed"] == 0 or (counts["transferred"] + counts["upgraded"]) > 0,
+            "message": summary_text,
+            "transferred": counts["transferred"],
+            "upgraded": counts["upgraded"],
+            "skipped": counts["skipped"],
+            "failed": counts["failed"],
+            "items": receipt_items,
+        }
+
+    def _collect_active_subscribe_rules(self) -> list[dict[str, Any]]:
+        """汇总手动配置的片名订阅规则及可选的 MoviePilot 宿主订阅列表"""
+        rules = list(getattr(self, "_subscribe_rules", []) or [])
+        if getattr(self, "_sync_mp_subscribes", False):
+            try:
+                from app.db.oper.subscribe import SubscribeOper
+
+                sub_list = SubscribeOper().list() or []
+                for sub in sub_list:
+                    if isinstance(sub, dict):
+                        s_name = str(sub.get("name") or "").strip()
+                        s_season = sub.get("season")
+                    else:
+                        s_name = str(getattr(sub, "name", "") or "").strip()
+                        s_season = getattr(sub, "season", None)
+                    if not s_name:
+                        continue
+                    rule_txt = f"{s_name} S{int(s_season):02d}" if s_season else s_name
+                    parsed = TgMessageParser.parse_subscribe_rule(rule_txt)
+                    if parsed:
+                        rules.append(parsed)
+            except Exception as e:
+                logger.debug(f"Pan123TgPilot 同步 MoviePilot 宿主订阅异常: {e}")
+
+        deduped: list[dict[str, Any]] = []
+        seen: set[tuple] = set()
+        for r in rules:
+            key = (r.get("norm_keyword"), r.get("season"), r.get("ep_start"), r.get("ep_end"))
+            if key not in seen:
+                seen.add(key)
+                deduped.append(r)
+        return deduped
+
+    def _service_search_subscribes(self) -> None:
+        """定时或后台执行片名订阅检索与缺失集数补全"""
+        if not self._enabled:
+            return
+        if not self._lock.acquire(blocking=False):
+            logger.warning("Pan123TgPilot 上一次巡检或补缺任务仍在进行中，跳过本次订阅检索")
+            return
+        try:
+            self._is_checking = True
+            self.execute_search_subscribes()
+        except Exception as e:
+            logger.error(f"Pan123TgPilot 订阅检索调度异常: {e}")
+        finally:
+            self._is_checking = False
+            self._lock.release()
+
+    def execute_search_subscribes(self) -> dict[str, Any]:
+        """检索所有已配置 TG 频道的历史消息，按片名订阅规则精准补全缺失电影/剧集集数"""
+        if not self._client or not self._watcher or not self._db:
+            return {"success": False, "msg": "插件未完成初始化或缺少配置"}
+        if not self._tg_channels:
+            return {"success": True, "msg": "未配置监控 TG 频道", "stats": {}}
+
+        rules = self._collect_active_subscribe_rules()
+        if not rules:
+            return {"success": True, "msg": "未配置任何影视订阅名称", "stats": {}}
+
+        stats = {
+            "rules_checked": len(rules),
+            "messages_matched": 0,
+            "transferred": 0,
+            "upgraded": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
+        max_pages = max(1, min(10, int(getattr(self, "_subscribe_search_max_pages", 3) or 3)))
+        logger.info(
+            f"Pan123TgPilot 开始订阅检索补缺: {len(rules)} 条订阅 × {len(self._tg_channels)} 个频道 (每频道最多翻 {max_pages} 页)..."
+        )
+
+        jobs: list[dict[str, Any]] = []
+        seen_msg_keys: set[tuple[str, str]] = set()
+        for rule in rules:
+            kw = rule["keyword"]
+            for ch in self._tg_channels:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    hits = self._watcher.search_channel_messages(
+                        ch,
+                        kw,
+                        max_pages=max_pages,
+                        stop_event=self._stop_event,
+                    )
+                except Exception as e:
+                    logger.warning(f"Pan123TgPilot 检索频道 {ch} 关键词「{kw}」异常: {e}")
+                    continue
+
+                for m_id, m_text in hits:
+                    msg_uid = (self._normalize_channel_key(ch), str(m_id))
+                    if msg_uid in seen_msg_keys:
+                        continue
+                    parsed = TgMessageParser.parse_message(text=m_text, msg_id=str(m_id), channel=ch)
+                    if not parsed or not TgMessageParser.matches_subscribe_rule(parsed, rule):
+                        continue
+                    seen_msg_keys.add(msg_uid)
+                    stats["messages_matched"] += 1
+                    try:
+                        status, job = self._prepare_message(channel=ch, msg_id=str(m_id), raw_text=m_text)
+                    except Exception as e:
+                        logger.error(f"Pan123TgPilot 订阅预处理消息异常 ({ch}/{m_id}): {e}")
+                        stats["failed"] += 1
+                        continue
+                    if job is not None:
+                        jobs.append(job)
+                    elif status == "skipped":
+                        stats["skipped"] += 1
+
+        # 批内去重，避免多频道/多条同资源重复转存
+        best_jobs: dict[str, dict] = {}
+        order_keys: list[str] = []
+        for idx, job in enumerate(jobs):
+            key = str(job.get("media_key") or f"__sub_{idx}")
+            if key not in best_jobs:
+                best_jobs[key] = job
+                order_keys.append(key)
+            else:
+                stats["skipped"] += 1
+                new_score = (job.get("resource") or {}).get("quality_score", 0)
+                cur_score = (best_jobs[key].get("resource") or {}).get("quality_score", 0)
+                if new_score > cur_score:
+                    best_jobs[key] = job
+
+        for key in order_keys:
+            if self._stop_event.is_set():
+                break
+            job = best_jobs[key]
+            try:
+                res = self._execute_transfer(job)
+            except Exception as e:
+                logger.error(f"Pan123TgPilot 订阅补缺转存异常: {e}")
+                res = "failed"
+            if res == "transferred":
+                stats["transferred"] += 1
+            elif res == "upgraded":
+                stats["upgraded"] += 1
+            elif res in ("skipped", "cancelled"):
+                stats["skipped"] += 1
+            else:
+                stats["failed"] += 1
+
+        summary_text = (
+            f"订阅检索补缺完成：{stats['rules_checked']} 条规则命中 {stats['messages_matched']} 条，"
+            f"补全转存 {stats['transferred']}，洗版 {stats['upgraded']}，"
+            f"已存跳过 {stats['skipped']}，失败 {stats['failed']}"
+        )
+        logger.info(f"Pan123TgPilot {summary_text}")
+        if hasattr(self, "save_data"):
+            try:
+                self.save_data(
+                    "subscribe_search_last_result",
+                    {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "summary": summary_text},
+                )
+            except Exception:
+                pass
+        return {"success": True, "msg": summary_text, "stats": stats}
+
     # ------------------------------------------------------------------ 表单构造辅助 (移动端自适应)
     @staticmethod
     def _col(content: list[dict], md: int = 6) -> dict:
@@ -1330,6 +1930,49 @@ class Pan123TgPilot(_PluginBase):
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
         """定义 MoviePilot V3 后台插件配置表单 (分组卡片 + 手机单列自适应)"""
         col, sw, fld = self._col, self._switch, self._field
+
+        manual_card = self._section("⚡ 手动识别与转存 (123 分享链接 / 秒传码)", "mdi-link-plus", [
+            {"component": "VRow", "content": [
+                col([{
+                    "component": "VTextarea",
+                    "props": {
+                        "model": "manual_transfer_input",
+                        "label": "粘贴 123 分享链接 / 提取码 / 123FSLinkV2 秒传码",
+                        "variant": "outlined",
+                        "rows": 3,
+                        "auto-grow": True,
+                        "placeholder": "支持单条或批量粘贴：\nhttps://www.123pan.com/s/xxxx?pwd=1234\n123FSLinkV2$md5#size#片名.2026.mkv",
+                        "hint": "填入后点击底部「保存」即刻识别并转存，执行后自动清空本输入框防重复触发；裸分享链接会自动扫描目录树反推片名与季集",
+                        "persistent-hint": True,
+                    },
+                }], md=12),
+                col([{
+                    "component": "VSelect",
+                    "props": {
+                        "model": "manual_transfer_media_type",
+                        "label": "分类覆盖",
+                        "variant": "outlined",
+                        "density": "comfortable",
+                        "items": [
+                            {"title": "自动识别 (默认)", "value": "auto"},
+                            {"title": "强制归类为电影", "value": "movie"},
+                            {"title": "强制归类为剧集", "value": "tv"},
+                        ],
+                    },
+                }], md=4),
+                col([fld(
+                    "manual_transfer_dir_id",
+                    "指定目标目录 ID (可选)",
+                    "留空则自动按电影/剧集分流到默认目录",
+                    placeholder="留空自动分流",
+                )], md=4),
+                col([sw(
+                    "manual_transfer_force",
+                    "忽略去重强制转存",
+                    "开启后跳过历史记录去重对比，强制重新转存一次",
+                )], md=4),
+            ]},
+        ])
 
         basic = self._section("基础设置", "mdi-cog", [
             {"component": "VRow", "content": [
@@ -1388,6 +2031,48 @@ class Pan123TgPilot(_PluginBase):
                     "保存后立即回溯补漏",
                     "临时忽略游标向后翻满「单轮最大补漏翻页数」补抓遗漏的历史消息（已转存自动跳过），触发后自动复位关闭",
                 )], md=12),
+            ]},
+        ])
+
+        subscribe = self._section("📌 影视订阅与缺失集数补全", "mdi-bookmark-plus", [
+            {"component": "VRow", "content": [
+                col([{
+                    "component": "VTextarea",
+                    "props": {
+                        "model": "subscribe_keywords",
+                        "label": "订阅影视名称列表 (每行一条)",
+                        "variant": "outlined",
+                        "rows": 3,
+                        "auto-grow": True,
+                        "placeholder": "谷雨\n庆余年 S02\n折月亮 S01E03-E08",
+                        "hint": "支持纯片名（全量检索补缺）或附带季/集数范围（如 S02 / S01E03-E08），精准检索已监控 TG 频道历史消息并自动跳过已有集数",
+                        "persistent-hint": True,
+                    },
+                }], md=12),
+                col([sw(
+                    "sync_mp_subscribes",
+                    "同步 MoviePilot 宿主订阅列表",
+                    "开启后自动合并 MoviePilot「订阅」中的电影/剧集名称一起检索补缺",
+                )], md=6),
+                col([sw(
+                    "search_subscribes_on_save",
+                    "保存后立即检索订阅并补缺",
+                    "保存配置后立即后台检索一遍订阅并自动复位关闭开关",
+                )], md=6),
+                col([fld(
+                    "subscribe_search_max_pages",
+                    "单频道检索翻页上限",
+                    "每个订阅词在单频道内最多向后检索页数 (1-10，默认 3 页 ≈ 60 条历史命中)",
+                    type="number",
+                    placeholder="3",
+                )], md=6),
+                col([fld(
+                    "subscribe_search_interval_hours",
+                    "定时自动检索周期 (小时)",
+                    "0 = 仅手动触发（默认）；填 N (如 6 或 12) 则每 N 小时自动检索补缺一次",
+                    type="number",
+                    placeholder="0",
+                )], md=6),
             ]},
         ])
 
@@ -1474,12 +2159,16 @@ class Pan123TgPilot(_PluginBase):
                     "text": "实时监控 Telegram 频道及 pan1.me 论坛板块，按画质评分自动转存/洗版到 123 云盘，支持每日签到、分享链接与 123FSLinkV2 秒传码。",
                 },
             },
-            basic, pan, tg, forum, upgrade,
+            manual_card, basic, pan, tg, subscribe, forum, upgrade,
         ]
 
         model = {
             "enabled": False,
             "run_now_on_save": False,
+            "manual_transfer_input": "",
+            "manual_transfer_media_type": "auto",
+            "manual_transfer_dir_id": "",
+            "manual_transfer_force": False,
             "pan123_token": "",
             "movie_target_dir_id": "",
             "tv_target_dir_id": "",
@@ -1489,6 +2178,11 @@ class Pan123TgPilot(_PluginBase):
             "backfill_on_save": False,
             "tg_proxy": "",
             "tg_bot_token": "",
+            "subscribe_keywords": "",
+            "sync_mp_subscribes": False,
+            "search_subscribes_on_save": False,
+            "subscribe_search_max_pages": 3,
+            "subscribe_search_interval_hours": 0,
             "pan1me_enabled": False,
             "pan1me_url": "https://pan1.me",
             "pan1me_username": "",
@@ -1763,6 +2457,59 @@ class Pan123TgPilot(_PluginBase):
             ],
         }
 
+        plugin_id = self.__class__.__name__
+        if hasattr(self, "get_data"):
+            receipt_lines: list[str] = []
+            try:
+                mt_last = self.get_data("manual_transfer_last_result")
+                if isinstance(mt_last, dict) and mt_last.get("summary"):
+                    receipt_lines.append(f"[{mt_last.get('time', '')}] {mt_last['summary']}")
+            except Exception:
+                pass
+            try:
+                sb_last = self.get_data("subscribe_search_last_result")
+                if isinstance(sb_last, dict) and sb_last.get("summary"):
+                    receipt_lines.append(f"[{sb_last.get('time', '')}] {sb_last['summary']}")
+            except Exception:
+                pass
+            if receipt_lines:
+                status_card["content"][1]["content"].append(
+                    {
+                        "component": "VAlert",
+                        "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mt-2"},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex flex-wrap align-center justify-space-between"},
+                                "content": [
+                                    {
+                                        "component": "span",
+                                        "props": {"class": "text-caption"},
+                                        "text": " | ".join(receipt_lines),
+                                    },
+                                    {
+                                        "component": "VBtn",
+                                        "props": {
+                                            "size": "x-small",
+                                            "variant": "text",
+                                            "color": "primary",
+                                            "text": "关闭提示",
+                                        },
+                                        "text": "关闭提示",
+                                        "events": {
+                                            "click": {
+                                                "api": f"plugin/{plugin_id}/clear_manual_result",
+                                                "method": "get",
+                                                "params": {},
+                                            }
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                )
+
         status_counts: dict[str, int] = {}
         if self._db and hasattr(self._db, "get_status_counts"):
             try:
@@ -2001,6 +2748,26 @@ class Pan123TgPilot(_PluginBase):
                 },
             }
         )
+        cleanup_buttons.append(
+            {
+                "component": "VBtn",
+                "props": {
+                    "size": "x-small",
+                    "variant": "tonal",
+                    "color": "info",
+                    "class": "ma-1",
+                    "text": "🔍 检索订阅并补缺",
+                },
+                "text": "🔍 检索订阅并补缺",
+                "events": {
+                    "click": {
+                        "api": f"plugin/{plugin_id}/search_subscribes",
+                        "method": "get",
+                        "params": {},
+                    }
+                },
+            }
+        )
 
         filter_toolbar = {
             "component": "div",
@@ -2235,6 +3002,34 @@ class Pan123TgPilot(_PluginBase):
                 "summary": "立即执行一次 pan1.me 论坛每日签到",
                 "description": "使用已配置的账号密码或 Cookie 立即请求论坛签到并返回结果",
             },
+            {
+                "path": "/manual_parse",
+                "endpoint": self._api_manual_parse,
+                "methods": ["POST", "GET"],
+                "auth": "bear",
+                "summary": "手动识别 123 分享链接与秒传码（仅预览不转存）",
+            },
+            {
+                "path": "/manual_transfer",
+                "endpoint": self._api_manual_transfer,
+                "methods": ["POST", "GET"],
+                "auth": "bear",
+                "summary": "手动识别并转存 123 分享链接与秒传码",
+            },
+            {
+                "path": "/clear_manual_result",
+                "endpoint": self._api_clear_manual_result,
+                "methods": ["POST", "GET"],
+                "auth": "bear",
+                "summary": "清空详情页最近手动转存/订阅补缺提示卡片",
+            },
+            {
+                "path": "/search_subscribes",
+                "endpoint": self._api_search_subscribes,
+                "methods": ["POST", "GET"],
+                "auth": "bear",
+                "summary": "按订阅片名检索已监控 TG 频道并补全缺失集数",
+            },
         ]
 
     def _api_ui_page(
@@ -2466,6 +3261,86 @@ class Pan123TgPilot(_PluginBase):
             return {"success": False, "code": 400, "message": "请先在配置中启用 pan1.me 论坛并填入账号或 Cookie", "data": None}
         ok, msg = self._maybe_run_pan1me_checkin(force=True)
         return {"success": ok, "code": 200 if ok else 500, "message": msg, "data": {"date": self._pan1me_last_checkin_date, "msg": msg}}
+
+    def _api_manual_parse(
+        self,
+        text: str = "",
+        media_type: str = "auto",
+        target_dir_id: str = "",
+    ) -> dict[str, Any]:
+        """API: 手动识别 123 分享链接 / 秒传码（仅预览识别结果，不执行转存）"""
+        raw = str(text or "").strip()
+        if not raw:
+            return {"success": False, "message": "请输入 123 分享链接、秒传码或资源文案", "data": {"items": []}}
+        items = self._manual_parse_items(
+            raw_text=raw,
+            media_type_override=media_type,
+            target_dir_id=target_dir_id,
+            inspect_tree=self._share_file_inspect,
+        )
+        safe_items = [
+            {k: v for k, v in it.items() if k not in ("resource", "_prefetched_tree")}
+            for it in items
+        ]
+        ok_cnt = sum(1 for it in safe_items if it.get("ok"))
+        return {
+            "success": ok_cnt > 0,
+            "message": f"识别完成：共 {len(safe_items)} 条，有效 {ok_cnt} 条",
+            "data": {"items": safe_items},
+        }
+
+    def _api_manual_transfer(
+        self,
+        text: str = "",
+        media_type: str = "auto",
+        target_dir_id: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """API: 手动识别并转存 123 分享链接 / 秒传码（严格三段式信封响应）"""
+        raw = str(text or "").strip()
+        if not raw:
+            return {"success": False, "message": "请输入 123 分享链接、秒传码或资源文案", "data": {"items": []}}
+        res = self._manual_transfer_items(
+            raw_text=raw,
+            media_type_override=media_type,
+            target_dir_id=target_dir_id,
+            force=self._is_truthy(force),
+        )
+        return {
+            "success": bool(res.get("success")),
+            "message": str(res.get("message") or ""),
+            "data": {
+                "transferred": res.get("transferred", 0),
+                "upgraded": res.get("upgraded", 0),
+                "skipped": res.get("skipped", 0),
+                "failed": res.get("failed", 0),
+                "items": res.get("items", []),
+            },
+        }
+
+    def _api_clear_manual_result(self) -> dict[str, Any]:
+        """API: 清除详情页展示的最近手动转存/订阅补缺结果提示"""
+        if hasattr(self, "save_data"):
+            try:
+                self.save_data("manual_transfer_last_result", {})
+                self.save_data("subscribe_search_last_result", {})
+            except Exception:
+                pass
+        return {"success": True, "message": "已关闭提示", "data": {"cleared": True}}
+
+    def _api_search_subscribes(self) -> dict[str, Any]:
+        """API: 立即执行片名订阅检索与缺失集数补全"""
+        if not self._client or not self._watcher or not self._db:
+            return {"success": False, "message": "插件未完成初始化或未配置 123 Token", "data": None}
+        rules = self._collect_active_subscribe_rules()
+        if not rules:
+            return {"success": False, "message": "请先在配置中添加订阅影视名称或开启同步宿主订阅", "data": None}
+        threading.Thread(target=self._service_search_subscribes, daemon=True).start()
+        return {
+            "success": True,
+            "message": f"已在后台启动订阅检索补缺（共 {len(rules)} 条订阅规则）",
+            "data": {"triggered": True, "rules_count": len(rules)},
+        }
 
 
 @eventmanager.register(EventType.PluginAction)

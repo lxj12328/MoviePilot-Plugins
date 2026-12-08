@@ -56,6 +56,10 @@
 | 参数名称 | 表单字段 | 类型 | 默认值 | 取值范围 / 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | **启用插件** | `enabled` | 布尔值 (Switch) | `false` | 是否开启 TG 频道自动转存服务 |
+| **手动识别与转存输入** | `manual_transfer_input` | 文本 (Textarea) | `空` | 粘贴 123 分享链接（可附提取码）、`123FSLinkV2` 秒传码或完整文案（支持批量），保存后立即识别转存并自动清空 |
+| **手动转存分类覆盖** | `manual_transfer_media_type` | 选项 (Select) | `auto` | `auto`（自动识别）/ `movie`（强制电影）/ `tv`（强制剧集），触发后自动复位为 `auto` |
+| **手动指定目标目录 ID** | `manual_transfer_dir_id` | 整数 / 文本 | `空` | 留空自动按电影/剧集分流；填目录 ID 则强制转存至指定目录，触发后自动清空 |
+| **手动忽略去重强制转存** | `manual_transfer_force` | 布尔值 (Switch) | `false` | 跳过历史记录去重对比强制转存一次，触发后自动复位关闭 |
 | **立即运行一次** | `run_now_on_save` | 布尔值 (Switch) / 按钮 | `false` | 保存配置时立刻在后台执行一次全量频道巡检与转存测试，无需等待定时周期 |
 | **发送转存成功通知** | `notify_enabled` | 布尔值 (Switch) | `false` | 转存或洗版成功后是否通过 MoviePilot 消息渠道发送通知，默认关闭 |
 | **123 云盘 Web Token** | `pan123_token` | 字符串 (Password) | `空` | 123 云盘网页版 Authorization / Token（必填） |
@@ -65,6 +69,11 @@
 | **抓取检查周期 (分钟)** | `check_interval` | 整数 (Number) | `10` | 周期性巡检频道的频率，推荐 5 ~ 30 分钟 |
 | **单轮最大补漏翻页数** | `tg_max_pages_per_run` | 整数 (Number) | `5` | 配合持久化消息游标使用 `?before=` 向后翻页，每页约 20 条，默认 5 页可无缝补齐单轮 ~100 条爆发消息（范围 `1~20`，填 `1` 仅抓首页） |
 | **保存后立即回溯补漏** | `backfill_on_save` | 布尔值 (Switch) | `false` | 临时忽略游标向后翻满 `tg_max_pages_per_run` 页补抓遗漏的历史消息（已存资源自动跳过），触发后自动复位关闭 |
+| **订阅影视名称列表** | `subscribe_keywords` | 文本 (Textarea) | `空` | 每行一条，支持 `谷雨`、`庆余年 S02`、`折月亮 S01E03-E08`，精准检索已监控频道历史补全缺失集数 |
+| **同步 MoviePilot 宿主订阅** | `sync_mp_subscribes` | 布尔值 (Switch) | `false` | 自动合并宿主「订阅」中的影视名称纳入 TG 频道检索补缺 |
+| **单频道检索翻页上限** | `subscribe_search_max_pages` | 整数 (Number) | `3` | 每个订阅词在单个频道内最多向后翻页检索的页数（`1~10`） |
+| **定时自动检索周期 (小时)** | `subscribe_search_interval_hours` | 整数 (Number) | `0` | `0` 表示仅手动触发；填 N（如 `6`/`12`）则每 N 小时后台自动检索补缺 |
+| **保存后立即检索订阅并补缺** | `search_subscribes_on_save` | 布尔值 (Switch) | `false` | 保存配置后立即后台检索一遍订阅并自动复位关闭 |
 | **TG 网络代理** | `tg_proxy` | 字符串 | `空` | HTTP / SOCKS5 代理地址，如 `http://127.0.0.1:7890`（国内服务器必填） |
 | **开启智能画质洗版** | `auto_upgrade` | 布尔值 (Switch) | `true` | 当检测到同一影视且画质评分更高时，自动转存新资源 |
 | **洗版成功后清理旧版** | `auto_delete_old_version` | 布尔值 (Switch) | `true` | 洗版成功后，自动将网盘中旧版文件移至回收站 |
@@ -146,11 +155,19 @@ flowchart LR
 - 详情页清单：采用与 123云盘助手同款的现代化交互式分页导航栏（支持首页/上一页/页码直跳/下一页/末页/快进快退 5 页、每页 15/20/50 条切换）及顶部媒体分类/状态筛选工具栏。
 - 完整检索与翻页使用 API：`GET /api/v1/plugin/Pan123TgPilot/records?keyword=八仙&status=saved&page=1&page_size=20`，返回 `total` / `pages` / `data`。
 - **网页端可视化记录清理、回溯与重扫**（仅删除插件历史记录表数据，**绝不删除 123 云盘文件**）：
-  - 在插件详情页顶部操作栏可点击 **`🗑 清理 <频道名>`**、**`🗑 清空全部记录`** 或每行右侧 **`删除`** 按钮精准删掉脏数据；点击 **`🔄 立即巡检重扫`** 立即执行增量巡检，点击 **`⏪ 回溯补抓最近 N 页`** 可临时忽略游标强制向后翻页补回遗漏的历史消息；
-  - 也可通过 API 触发：`GET /api/v1/plugin/Pan123TgPilot/clear_records?channel=@xx123pan&rerun=true`（支持 `record_id`、`channel`、`keyword`、`clear_all=true`、`rerun=true`）或 `GET /api/v1/plugin/Pan123TgPilot/manual_check?backfill_pages=5`。
+  - 在插件详情页顶部操作栏可点击 **`🗑 清理 <频道名>`**、**`🗑 清空全部记录`** 或每行右侧 **`删除`** 按钮精准删掉脏数据；点击 **`🔄 立即巡检重扫`** 立即执行增量巡检，点击 **`⏪ 回溯补抓最近 N 页`** 可临时忽略游标强制向后翻页补回遗漏的历史消息，点击 **`🔍 检索订阅并补缺`** 可按片名订阅列表在已监控频道内定向检索并补齐缺失集数；
+  - 也可通过 API 触发：`GET /api/v1/plugin/Pan123TgPilot/clear_records?channel=@xx123pan&rerun=true`、`GET /api/v1/plugin/Pan123TgPilot/manual_check?backfill_pages=5`、`POST /api/v1/plugin/Pan123TgPilot/manual_parse`、`POST /api/v1/plugin/Pan123TgPilot/manual_transfer` 及 `GET /api/v1/plugin/Pan123TgPilot/search_subscribes`。
 - 手动按天清理：`/purge`（保留天数为 0 时不会删除任何数据）。
 
 ## 6. 版本历史 (Changelog)
+
+### v1.6.0
+- **新增界面手动识别与转存 123 分享链接 / 秒传码**：
+  - 配置页顶部新增 **`⚡ 手动识别与转存`** 卡片，支持单条或批量粘贴 123 分享链接（自动配对提取码）、`123FSLink` / `123FSLinkV2` 秒传码或完整文案；裸分享链接会自动预扫分享目录树反推出片名、年份与 `SxxExx`，支持分类覆盖、自定义目录 ID 与忽略去重强制转存，保存执行后自动清空输入并在详情页展示执行回执。
+  - 新增标准 V3 API `/api/v1/plugin/Pan123TgPilot/manual_parse`（仅识别预览）、`/manual_transfer` 与 `/clear_manual_result`。
+- **新增片名订阅与频道历史检索缺失集数补全**：
+  - 配置页新增 **`📌 影视订阅与缺失集数补全`** 分组，支持填写片名及可选季集区间（如 `谷雨`、`庆余年 S02`、`折月亮 S01E03-E08`）或开启同步 MoviePilot 宿主 `SubscribeOper` 订阅列表。
+  - 基于 TG 频道内历史检索（`https://t.me/s/{channel}?q=关键词&before=min_id`）精准筛选命中片名的发布帖（过滤简介顺带提及），结合本地数据库去重与 123 云盘目标目录增量预检只补全缺失集数；支持详情页一键 **`🔍 检索订阅并补缺`**、`/search_subscribes` API 与独立低频定时检索。
 
 ### v1.5.1
 - **新增一键历史回溯补漏与直观翻页进度日志**：

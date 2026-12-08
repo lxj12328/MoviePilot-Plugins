@@ -392,6 +392,25 @@ class TestClientAndWatcher(unittest.TestCase):
         self.assertEqual(len(msgs), 60)
         self.assertEqual([int(m[0]) for m in msgs], list(range(1001, 1061)))
 
+    @patch("pan123tgpilot.tg_watcher.time.sleep")
+    def test_tg_watcher_search_channel_messages_pagination(self, _mock_sleep):
+        """验证 search_channel_messages 使用 ?q=关键词&before=min_id 翻页检索历史并去重排序"""
+        watcher = TgChannelWatcher()
+        calls = []
+
+        def fake_page(channel_username, before_id=None, query=""):
+            calls.append((channel_username, query, before_id))
+            if before_id is None:
+                return [("300", "谷雨 S01E05"), ("305", "谷雨 S01E06")]
+            if before_id == 300:
+                return [("210", "谷雨 S01E03"), ("300", "谷雨 S01E05")]
+            return []
+
+        watcher._fetch_web_preview_page = fake_page
+        res = watcher.search_channel_messages("@xx123pan", "谷雨", max_pages=3)
+        self.assertEqual(calls, [("xx123pan", "谷雨", None), ("xx123pan", "谷雨", 300), ("xx123pan", "谷雨", 210)])
+        self.assertEqual([m[0] for m in res], ["210", "300", "305"])
+
 
 if __name__ == "__main__":
     unittest.main()
